@@ -6,16 +6,16 @@
 src/pricing_service/entrypoints/consumer.py
 имена обменника очереди и routing_key в src/monitoring_service/rabbitq/topology/competitor_prices_update.py
 
-Eлисей перенести к себе создание обменника colecctions_exchange
-создание очереди collections_requested_queue 
-и bind очереди с обменником bind_collection_requested
-в inbox-воркера 
-src/collector_service/entrypoints/consumer.py
-имена обменника очереди и routing_key в src/monitoring_service/rabbitq/topology/collections.py
+Елисей. При запуске consumer в Collector объяви обменник collections.commands
+и очередь collector.collection.requested, затем настрой её bindings.
+За основу возьми declare_collections_exchange, declare_collection_requested_queue
+и bind_collection_requested из rabbitmq/topology/collections.py.
+В начале того файла указаны ключи ретрая, возврата и DLQ для Collector.
 
-
-остальная логика в зависимости от контекста ваших сервисов
-после переносов удалить в этом файле создание очередей
+Когда Collector возьмёт на себя объявление очереди, уберём отсюда вызовы
+declare_collection_requested_queue и bind_collection_requested. Monitoring
+продолжит объявлять collections.commands для публикации collection.requested.
+примерный путь inbox-воркера src/collector_service/entrypoints/consumer.py
 """
 import asyncio
 import logging
@@ -50,6 +50,7 @@ async def main() -> None:
 
     try:
         channel = await declare_channel(connection)
+        await channel.set_qos(prefetch_count=1)
 
         collection_exchange = await declare_collections_exchange(channel)
         prices_exchange = await declare_prices_update_exchange(channel)
