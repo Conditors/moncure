@@ -33,6 +33,7 @@ class Settings(BaseSettings):
 
     outbox_batch_size: int = Field(default=10, gt=0)
     outbox_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    max_retry_attempts: int = Field(default=3, gt=0)
 
     @property
     def postgres_url(self) -> URL:
