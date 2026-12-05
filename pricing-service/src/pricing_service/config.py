@@ -11,7 +11,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        env_prefix="PRICING_",
         case_sensitive=False,
         extra="ignore",
     )
@@ -27,9 +26,20 @@ class Settings(BaseSettings):
     db_pool_timeout: int = Field(gt=0, le=60)
 
     @property
-    def postgres_url(self) -> URL:
+    def async_postgres_url(self) -> URL:
         return URL.create(
             drivername="postgresql+asyncpg",
+            username=self.postgres_user,
+            password=self.postgres_password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
+        )
+
+    @property
+    def sync_postgres_url(self) -> URL:
+        return URL.create(
+            drivername="postgresql+psycopg2",
             username=self.postgres_user,
             password=self.postgres_password.get_secret_value(),
             host=self.postgres_host,
