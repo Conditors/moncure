@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from monitoring_service.db.repositories.advisory_lock import PostgresAdvisoryLock
+from monitoring_service.db.repositories.collection_batches import CollectionBatchRepository
+from monitoring_service.db.repositories.collection_job import CollectionJobRepository
 from monitoring_service.db.repositories.competitor_offer import CompetitorOfferRepository
 from monitoring_service.db.repositories.import_job import ImportJobRepository
 from monitoring_service.db.repositories.price_observations import PriceObservationsRepository
@@ -27,6 +29,8 @@ class UnitOfWork:
         self.price_observation = PriceObservationsRepository(self._session)
         self.products = ProductRepository(self._session)
         self.competitors = CompetitorOfferRepository(self._session)
+        self.collection_batches = CollectionBatchRepository(self._session)
+        self.collection_job = CollectionJobRepository(self._session)
         self.inbox = InboxRepository(self._session)
         self.outbox = RabbitMQOutboxRepository(self._session)
 

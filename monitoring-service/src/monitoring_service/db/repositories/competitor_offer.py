@@ -28,3 +28,16 @@ class CompetitorOfferRepository:
         )
         offer = await self._session.execute(statement)
         return offer.scalar_one_or_none()
+
+    async def list_active_by_product(self, organization_id: UUID, product_id: UUID) -> list[CompetitorOffer]:
+        statement = (
+            select(CompetitorOffer)
+            .where(
+                (CompetitorOffer.organization_id == organization_id),
+                (CompetitorOffer.product_id == product_id),
+                (CompetitorOffer.is_active.is_(True))
+            )
+        )
+
+        offers = await self._session.execute(statement)
+        return list(offers.scalars().all())

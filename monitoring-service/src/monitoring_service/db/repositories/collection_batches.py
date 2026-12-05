@@ -1,0 +1,32 @@
+
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from monitoring_service.db.models.collection_batches import CollectionBatch, CollectionBatchStatus
+
+class CollectionBatchRepository:
+    def __init__(self, session: AsyncSession):
+        self._session = session
+
+    def add(self, batch: CollectionBatch) -> None:
+        self._session.add(batch)
+
+    async def get_active_by_product(self, organization_id: UUID, product_id: UUID) -> CollectionBatch | None:
+        statement = (
+            select(CollectionBatch)
+            .where(
+                (CollectionBatch.organization_id == organization_id),
+                (CollectionBatch.product_id == product_id),
+                (CollectionBatch.status.in_((
+                    CollectionBatchStatus.PENDING,
+                    CollectionBatchStatus.PROCESSING,
+                    ))
+                ),
+            )
+        )
+        batch = await self._session.execute(statement)
+        return batch.scalar_one_or_none()
+
+    
