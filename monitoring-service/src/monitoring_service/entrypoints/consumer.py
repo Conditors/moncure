@@ -22,7 +22,7 @@ from monitoring_service.rabbitmq.topology.collections import (
     declare_collections_retry_exchange,
     declare_completed_queue,
 )
-from monitoring_service.services.product_import import ProductImportService
+from monitoring_service.services.import_job import ImportJobService
 from monitoring_service.workers.collection_consumer import handle_collection_completed
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ async def main() -> None:
         collection_retry_exchange = await declare_collections_retry_exchange(channel)
         completed_retry = await declare_collection_completed_retry_queue(channel)
         await bind_collection_completed_retry_queue(collection_retry_exchange, completed_retry)
-        service = ProductImportService(lambda: UnitOfWork(async_session_factory))
+        service = ImportJobService(lambda: UnitOfWork(async_session_factory))
         consumer_callback = partial(
             handle_collection_completed,
             service=service,

@@ -10,7 +10,7 @@ from monitoring_service.rabbitmq.retry import retry_or_send_to_dlq
 from monitoring_service.rabbitmq.topology.collections import (
     COLLECTION_COMPLETED_RETRY_ROUTING_KEY,
 )
-from monitoring_service.services.product_import import ProductImportService
+from monitoring_service.services.import_job import ImportJobService
 
 logger = logging.getLogger(__name__)
 result_adapter = TypeAdapter[CollectionCompletedV1](CollectionCompletedV1)
@@ -19,7 +19,7 @@ result_adapter = TypeAdapter[CollectionCompletedV1](CollectionCompletedV1)
 async def handle_collection_completed(
     message: AbstractIncomingMessage,
     *,
-    service: ProductImportService,
+    service: ImportJobService,
     retry_exchange: AbstractExchange,
     max_retry_attempts: int,
 ) -> None:
