@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -5,6 +6,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from monitoring_service.db.models.import_job import (
+    IMPORT_AWAITING_RESULT_PREDICATE,
     ImportJob,
     ImportJobStatus,
     ImportJobType,
@@ -58,6 +60,18 @@ class ImportJobRepository:
         
         job = await self._session.execute(statement)
         return job.scalar_one_or_none()
+
+    async def get_expired_for_update(
+        self, *, older_than: datetime, limit: int
+    ) -> list[ImportJob]:
+        statement = (
+            select(ImportJob)
+            .where(text(IMPORT_AWAITING_RESULT_PREDICATE), ImportJob.created_at <= older_than)
+            .order_by(ImportJob.created_at, ImportJob.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list((await self._session.scalars(statement)).all())
 
     async def get_active_own_by_url(
         self,

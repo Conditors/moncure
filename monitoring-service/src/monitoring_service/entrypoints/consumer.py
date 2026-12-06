@@ -1,7 +1,13 @@
 import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
+
 from monitoring_service.config import get_settings
+from monitoring_service.db.errors import is_retryable_database_error
 from monitoring_service.db.session import async_engine, async_session_factory
 from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.rabbitmq.connection import connect_rabbitmq, declare_channel
@@ -18,6 +24,8 @@ from monitoring_service.rabbitmq.topology.collections import (
 )
 from monitoring_service.services.product_import import ProductImportService
 from monitoring_service.workers.collection_consumer import handle_collection_completed
+
+logger = logging.getLogger(__name__)
 
 
 async def main() -> None:
@@ -47,7 +55,17 @@ async def main() -> None:
         )
 
         await completed_queue.consume(consumer_callback, no_ack=False)
-        await asyncio.Future()
+        import_timeout = timedelta(seconds=get_settings().import_collection_timeout_seconds)
+        while True:
+            try:
+                await service.expire_stale_imports(
+                    older_than=datetime.now(UTC) - import_timeout, limit=100
+                )
+            except (DBAPIError, DatabaseTimeoutError, OSError) as error:
+                if not is_retryable_database_error(error):
+                    raise
+                logger.warning("import.expiration_retry", exc_info=True)
+            await asyncio.sleep(10)
 
     finally:
         await connection.close()

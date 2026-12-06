@@ -18,3 +18,4 @@ class ImportJobDetails:
     draft_data: ImportDraftV1 | None = None
     error_code: str | None = None
     created_product_id: UUID | None = None
+    created_competitor_offer_id: UUID | None = None

@@ -1,15 +1,21 @@
 import asyncio
+import logging
 from datetime import datetime, UTC
 
 from aio_pika.exceptions import AMQPError
 from aio_pika.abc import AbstractExchange
 from collections.abc import Callable, Mapping
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 
 from monitoring_service.contracts.collection import CollectionRequestedPayloadV1, CollectionRequestedV1
 from monitoring_service.contracts.competitor_prices import CompetitorPricesUpdatedPayloadV1, CompetitorPricesUpdatedV1
 from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
+from monitoring_service.db.errors import is_retryable_database_error
 from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.rabbitmq.publisher import publish_message
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -119,6 +125,12 @@ class RabbitMqOutboxWorker:
                 published_count = await publisher.publish_batch()
 
             except (OSError, AMQPError):
+                await asyncio.sleep(self._outbox_poll_interval_seconds)
+                continue
+            except (DBAPIError, DatabaseTimeoutError) as error:
+                if not is_retryable_database_error(error):
+                    raise
+                logger.warning("outbox.database_retry", exc_info=True)
                 await asyncio.sleep(self._outbox_poll_interval_seconds)
                 continue
 

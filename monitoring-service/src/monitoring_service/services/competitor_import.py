@@ -19,6 +19,7 @@ from monitoring_service.exceptions.domain_exceptions import (
     ProductNotFoundError,
 )
 from monitoring_service.services.import_dto import ImportJobResult
+from monitoring_service.services.import_validation import validate_import_confirmation
 from monitoring_service.url_normalization import normalize_product_url
 
 @dataclass(frozen=True)
@@ -27,6 +28,11 @@ class ConfirmCompetitorCommand:
     current_price: Decimal
     article: str | None = None
     source: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_import_confirmation(
+            name=self.name, price=self.current_price, article=self.article, source=self.source
+        )
 
 class CompetitorImportService:
     def __init__(self, uow_factory: Callable[[], UnitOfWork]) -> None:

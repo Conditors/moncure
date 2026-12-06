@@ -2,10 +2,9 @@ import logging
 
 from aio_pika.abc import AbstractExchange, AbstractIncomingMessage
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 
 from monitoring_service.contracts.collection import CollectionCompletedV1
+from monitoring_service.db.errors import is_retryable_database_error
 from monitoring_service.exceptions.domain_exceptions import ImportJobNotFoundError
 from monitoring_service.rabbitmq.retry import retry_or_send_to_dlq
 from monitoring_service.rabbitmq.topology.collections import (
@@ -15,27 +14,6 @@ from monitoring_service.services.product_import import ProductImportService
 
 logger = logging.getLogger(__name__)
 result_adapter = TypeAdapter[CollectionCompletedV1](CollectionCompletedV1)
-
-
-def _is_retryable(error: Exception) -> bool:
-    if isinstance(error, (OSError, DatabaseTimeoutError)):
-        return True
-    if not isinstance(error, DBAPIError):
-        return False
-    sqlstate = getattr(error.orig, "sqlstate", "") or ""
-    return (
-        error.connection_invalidated
-        or sqlstate.startswith("08")
-        or sqlstate
-        in {
-            "40001",  # serialization failure
-            "40P01",  # deadlock
-            "55P03",  # lock unavailable
-            "57P01",  # administrative shutdown
-            "57P02",  # crash shutdown
-            "57P03",  # database cannot accept connections yet
-        }
-    )
 
 
 async def handle_collection_completed(
@@ -73,7 +51,7 @@ async def handle_collection_completed(
         )
         await message.reject(requeue=False)
     except Exception as error:
-        if not _is_retryable(error):
+        if not is_retryable_database_error(error):
             logger.exception(
                 "collection_result.processing_failed", extra={"job_id": event.job_id}
             )
