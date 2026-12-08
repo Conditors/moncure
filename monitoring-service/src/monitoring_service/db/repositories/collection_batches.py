@@ -13,6 +13,16 @@ class CollectionBatchRepository:
     def add(self, batch: CollectionBatch) -> None:
         self._session.add(batch)
 
+    async def get_by_id_for_update(self, batch_id: UUID) -> CollectionBatch | None:
+        statement = (
+            select(CollectionBatch)
+            .where(CollectionBatch.id == batch_id)
+            .with_for_update()
+        )
+        batch = await self._session.execute(statement)
+        return batch.scalar_one_or_none()
+
+
     async def get_active_by_product(self, organization_id: UUID, product_id: UUID) -> CollectionBatch | None:
         statement = (
             select(CollectionBatch)

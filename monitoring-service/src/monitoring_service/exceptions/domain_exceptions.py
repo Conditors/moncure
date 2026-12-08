@@ -32,14 +32,14 @@ class ImportJobNotFoundError(Exception):
     ):
         self.job_id = job_id
 
-        super().__init__(f"A job with id={job_id} was not found.")
+        super().__init__(f"A import_job with id={job_id} was not found.")
 
 
 class ImportJobImpossibleUpdateError(Exception):
     def __init__(self, job_id: UUID):
         self.job_id = job_id
 
-        super().__init__(f"job with id={job_id} cannot be update")
+        super().__init__(f"import_job with id={job_id} cannot be update")
 
 
 class ImportTypeSupportedError(Exception):
@@ -51,5 +51,24 @@ class ImportTypeSupportedError(Exception):
         self.trigger_type = trigger_type
 
         super().__init__(
-            f"Type {import_type} not supported in this import for import with id={job_id} type must be {trigger_type}"
+            f"Type {import_type} not supported in this import for import_job with id={job_id} type must be {trigger_type}"
         )
+
+
+class CollectionBatchNotFoundError(Exception):
+    def __init__(
+        self,
+        batch_id: UUID,
+    ):
+        self.batch_id = batch_id
+
+        super().__init__(f"A collecion_batch with id={batch_id} was not found.")
+
+class CollectionJobNotFoundError(Exception):
+    def __init__(
+        self,
+        job_id: UUID,
+    ):
+        self.job_id = job_id
+
+        super().__init__(f"A collecion_job with id={job_id} was not found.")

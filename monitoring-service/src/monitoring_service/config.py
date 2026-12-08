@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     outbox_poll_interval_seconds: float = Field(default=1.0, gt=0)
     max_retry_attempts: int = Field(default=3, gt=0)
     import_collection_timeout_seconds: int = Field(default=900, gt=0)
+    collection_batch_timeout_seconds: int = Field(default=900, gt=0)
 
     @property
     def postgres_url(self) -> URL:

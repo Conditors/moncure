@@ -1,8 +1,9 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -23,13 +24,17 @@ from monitoring_service.db.models import (
     CollectionBatch,
     CollectionBatchStatus,
     CollectionJob,
+    CollectionJobStatus,
     CompetitorOffer,
+    PriceObservation,
     Product,
+    RabbitMqInbox,
     RabbitMqOutbox,
 )
 from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus
 from monitoring_service.db.repositories.rabbitmq_outbox import RabbitMQOutboxRepository
 from monitoring_service.db.uow import UnitOfWork
+from monitoring_service.exceptions.domain_exceptions import CollectionJobNotFoundError
 from monitoring_service.rabbitmq.topology.collections import (
     COLLECTION_REQUESTED_ROUTING_KEY,
     bind_collection_requested,
@@ -40,6 +45,7 @@ from monitoring_service.services.competitor_price_update import (
     CompetitorPriceUpdateService,
 )
 from monitoring_service.workers.rabbitmq_outbox import RabbitMqOutoxPublisher
+from tests.test_product_import_postgres import failure, success
 
 pytestmark = pytest.mark.asyncio
 
@@ -207,6 +213,221 @@ async def test_outbox_insert_error_rolls_back_batch_and_jobs(
             )
             is None
         )
+
+
+async def test_result_updates_progress_and_stages_availability_until_finalization(
+    engine: AsyncEngine,
+) -> None:
+    organization_id, product_id, _ = await seed_product(engine, active=3)
+    sessions = async_sessionmaker(engine)
+    service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+    started = await service.start_manual_update(organization_id, product_id, uuid4())
+    assert started.batch_id is not None
+    async with sessions() as reader:
+        job_ids = (
+            await reader.scalars(
+                select(CollectionJob.id).where(
+                    CollectionJob.batch_id == started.batch_id
+                )
+            )
+        ).all()
+
+    out_of_stock = success(
+        job_ids[0], currency=None, availability="OUT_OF_STOCK"
+    ).model_copy(update={"job_kind": "COLLECTION_JOB"})
+    duplicate = out_of_stock.model_copy(update={"message_id": uuid4()})
+    outcomes = await asyncio.gather(
+        service.apply_collection_result(out_of_stock),
+        service.apply_collection_result(duplicate),
+    )
+    assert sorted(outcomes) == [False, True]
+
+    failed = failure(job_ids[1]).model_copy(update={"job_kind": "COLLECTION_JOB"})
+    assert await service.apply_collection_result(failed)
+
+    async with sessions() as reader:
+        batch = await reader.get(CollectionBatch, started.batch_id)
+        assert batch is not None
+        assert (batch.completed_jobs, batch.succeeded_jobs, batch.failed_jobs) == (
+            2,
+            1,
+            1,
+        )
+        checked = await reader.get(CollectionJob, job_ids[0])
+        assert checked is not None and checked.status == CollectionJobStatus.COMPLETED
+        assert checked.result_data == out_of_stock.data.model_dump(mode="json")
+        assert checked.completed_at == out_of_stock.completed_at
+        offer = await reader.get(CompetitorOffer, checked.competitor_offer_id)
+        assert offer is not None
+        assert offer.availability_status == CompetitorAvailabilityStatus.AVAILABLE
+        rejected = await reader.get(CollectionJob, job_ids[1])
+        assert rejected is not None and rejected.status == CollectionJobStatus.FAILED
+        assert rejected.error_code == failed.error.code
+        assert rejected.completed_at == failed.completed_at
+
+
+async def test_finalization_applies_successful_results_and_records_observations(
+    engine: AsyncEngine,
+) -> None:
+    organization_id, product_id, _ = await seed_product(engine, active=4)
+    sessions = async_sessionmaker(engine)
+    service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+    started = await service.start_manual_update(organization_id, product_id, uuid4())
+    assert started.batch_id is not None
+    async with sessions() as reader:
+        job_ids = (
+            await reader.scalars(
+                select(CollectionJob.id).where(
+                    CollectionJob.batch_id == started.batch_id
+                )
+            )
+        ).all()
+
+    lower_price = success(job_ids[0])
+    lower_price = lower_price.model_copy(
+        update={
+            "job_kind": "COLLECTION_JOB",
+            "data": lower_price.data.model_copy(update={"price": Decimal("9.00")}),
+        }
+    )
+    out_of_stock = success(
+        job_ids[1], currency=None, availability="OUT_OF_STOCK"
+    ).model_copy(update={"job_kind": "COLLECTION_JOB"})
+    unchanged = success(job_ids[2]).model_copy(update={"job_kind": "COLLECTION_JOB"})
+    failed = failure(job_ids[3]).model_copy(update={"job_kind": "COLLECTION_JOB"})
+
+    for result in (lower_price, out_of_stock, failed, unchanged):
+        assert await service.apply_collection_result(result)
+
+    async with sessions() as reader:
+        batch = await reader.get(CollectionBatch, started.batch_id)
+        assert batch is not None and batch.changed_jobs == 2
+        observations = (
+            await reader.scalars(
+                select(PriceObservation).where(
+                    PriceObservation.collection_job_id.in_(job_ids),
+                )
+            )
+        ).all()
+        by_job = {
+            observation.collection_job_id: observation for observation in observations
+        }
+        assert set(by_job) == {
+            lower_price.job_id,
+            out_of_stock.job_id,
+            unchanged.job_id,
+        }
+
+        for result, expected_price, availability, expected_version, changed in (
+            (
+                lower_price,
+                Decimal("9.00"),
+                CompetitorAvailabilityStatus.AVAILABLE,
+                2,
+                True,
+            ),
+            (
+                out_of_stock,
+                Decimal("10.00"),
+                CompetitorAvailabilityStatus.OUT_OF_STOCK,
+                1,
+                True,
+            ),
+            (
+                unchanged,
+                Decimal("10.00"),
+                CompetitorAvailabilityStatus.AVAILABLE,
+                1,
+                False,
+            ),
+        ):
+            job = await reader.get(CollectionJob, result.job_id)
+            assert job is not None and job.data_changed is changed
+            offer = await reader.get(CompetitorOffer, job.competitor_offer_id)
+            assert offer is not None
+            assert offer.current_price == expected_price
+            assert offer.current_price_version == expected_version
+            assert offer.availability_status == availability
+            assert offer.last_checked_at == result.completed_at
+
+            observation = by_job[result.job_id]
+            assert observation.competitor_offer_id == offer.id
+            assert observation.price == result.data.price
+            assert observation.currency == result.data.currency
+            assert observation.price_version == expected_version
+            assert observation.availability_status == availability
+            assert observation.observed_at == result.completed_at
+
+
+async def test_unknown_collection_job_rolls_back_inbox(engine: AsyncEngine) -> None:
+    sessions = async_sessionmaker(engine)
+    service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+    event = success(uuid4()).model_copy(update={"job_kind": "COLLECTION_JOB"})
+
+    with pytest.raises(CollectionJobNotFoundError) as raised:
+        await service.apply_collection_result(event)
+
+    assert raised.value.job_id == event.job_id
+    async with sessions() as reader:
+        assert await reader.get(RabbitMqInbox, event.message_id) is None
+
+
+async def test_expire_batch_closes_unfinished_jobs_at_deadline(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    organization_id, product_id, _ = await seed_product(engine, active=2)
+    sessions = async_sessionmaker(engine)
+    timeout = timedelta(minutes=10)
+    service = CompetitorPriceUpdateService(
+        lambda: UnitOfWork(sessions), batch_timeout=timeout
+    )
+    started = await service.start_manual_update(organization_id, product_id, uuid4())
+    assert started.batch_id is not None
+
+    created_at = datetime(2026, 12, 7, 12, tzinfo=UTC)
+    deadline = created_at + timeout
+    async with sessions.begin() as writer:
+        batch = await writer.get(CollectionBatch, started.batch_id)
+        assert batch is not None
+        batch.created_at = created_at
+        job_ids = (
+            await writer.scalars(
+                select(CollectionJob.id).where(CollectionJob.batch_id == batch.id)
+            )
+        ).all()
+
+    result = success(job_ids[0]).model_copy(update={"job_kind": "COLLECTION_JOB"})
+    assert await service.apply_collection_result(result)
+    clock = Mock()
+    clock.now.side_effect = [deadline - timedelta(seconds=1), deadline]
+    monkeypatch.setattr(
+        "monitoring_service.services.competitor_price_update.datetime", clock
+    )
+    finalize = AsyncMock()
+    monkeypatch.setattr(service, "_finalize_batch", finalize)
+
+    assert not await service.expire_batch(started.batch_id)
+    finalize.assert_not_awaited()
+    async with sessions() as reader:
+        waiting = await reader.get(CollectionJob, job_ids[1])
+        assert waiting is not None and waiting.status == CollectionJobStatus.PENDING
+
+    assert await service.expire_batch(started.batch_id)
+    finalize.assert_awaited_once()
+    async with sessions() as reader:
+        batch = await reader.get(CollectionBatch, started.batch_id)
+        assert batch is not None
+        assert (batch.completed_jobs, batch.succeeded_jobs, batch.failed_jobs) == (
+            2,
+            1,
+            1,
+        )
+        checked = await reader.get(CollectionJob, job_ids[0])
+        assert checked is not None and checked.status == CollectionJobStatus.COMPLETED
+        expired = await reader.get(CollectionJob, job_ids[1])
+        assert expired is not None and expired.status == CollectionJobStatus.FAILED
+        assert expired.error_code == "collection_timeout"
+        assert expired.completed_at == deadline
 
 
 @pytest_asyncio.fixture
