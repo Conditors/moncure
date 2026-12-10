@@ -15,6 +15,7 @@ from sqlalchemy import (
     Uuid,
     false,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from monitoring_service.db.models.base import Base
@@ -56,6 +57,7 @@ class CollectionJob(
         server_default=CollectionJobStatus.PENDING.value,
         nullable=False,
     )
+    result_data: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
     data_changed: Mapped[bool] = mapped_column(
         Boolean,
         server_default=false(),

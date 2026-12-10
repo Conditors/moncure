@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -23,13 +23,18 @@ from monitoring_service.db.models.competitor_offer import (
 from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.exceptions.domain_exceptions import (
     CompetitorUrlAlreadyExists,
+    ImportJobNotFoundError,
     ProductNotFoundError,
 )
 from monitoring_service.services.competitor_import import (
     CompetitorImportService,
     ConfirmCompetitorCommand,
 )
-from monitoring_service.services.product_import import ProductImportService
+from monitoring_service.services.import_job import ImportJobService
+from monitoring_service.services.product_import import (
+    ConfirmOwnProductCommand,
+    ProductImportService,
+)
 from tests.test_product_import_postgres import success
 
 pytestmark = pytest.mark.asyncio
@@ -157,9 +162,81 @@ async def ready_import(
     service = CompetitorImportService(lambda: UnitOfWork(sessions))
     result = await service.start_competitor_import(organization_id, product_id, url)
     event = success(result.job_id)
-    collector_results = ProductImportService(lambda: UnitOfWork(sessions))
+    collector_results = ImportJobService(lambda: UnitOfWork(sessions))
     assert await collector_results.apply_collection_result(event)
     return result.job_id, event.completed_at
+
+
+async def test_completed_import_details_return_the_created_entity(
+    engine: AsyncEngine, targets: tuple[UUID, UUID, UUID]
+) -> None:
+    organization_id, product_id, _ = targets
+    sessions = async_sessionmaker(engine)
+    competitor_imports = CompetitorImportService(lambda: UnitOfWork(sessions))
+    products = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
+    competitor_job_id, _ = await ready_import(sessions, organization_id, product_id, URL)
+    offer_id = await competitor_imports.confirm(organization_id, competitor_job_id, COMMAND)
+    own_url = f"{URL}/own"
+    own_job = await products.start_own_product(organization_id, own_url)
+    assert await import_jobs.apply_collection_result(success(own_job.job_id))
+    own_id = await products.confirm(
+        organization_id, own_job.job_id,
+        ConfirmOwnProductCommand(name="Own product", price=Decimal("10.00")),
+    )
+
+    competitor_details = await import_jobs.get(competitor_job_id, organization_id)
+    own_details = await import_jobs.get(own_job.job_id, organization_id)
+    assert competitor_details.status is ImportJobStatus.COMPLETED
+    assert competitor_details.created_competitor_offer_id == offer_id
+    assert competitor_details.created_product_id is None
+    assert own_details.status is ImportJobStatus.COMPLETED
+    assert own_details.created_product_id == own_id
+    assert own_details.created_competitor_offer_id is None
+    for job_id in (competitor_job_id, own_job.job_id):
+        with pytest.raises(ImportJobNotFoundError):
+            await import_jobs.get(job_id, uuid4())
+
+
+async def test_timeout_releases_import_urls_and_preserves_ready_drafts(
+    engine: AsyncEngine, targets: tuple[UUID, UUID, UUID]
+) -> None:
+    organization_id, product_id, _ = targets
+    sessions = async_sessionmaker(engine)
+    products = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
+    competitor_imports = CompetitorImportService(lambda: UnitOfWork(sessions))
+    own = await products.start_own_product(organization_id, URL)
+    competitor = await competitor_imports.start_competitor_import(organization_id, product_id, URL)
+    ready = await products.start_own_product(organization_id, f"{URL}/ready")
+    fresh = await products.start_own_product(organization_id, f"{URL}/fresh")
+    assert await import_jobs.apply_collection_result(success(ready.job_id))
+    cutoff = datetime.now(UTC) - timedelta(minutes=15)
+    async with sessions.begin() as writer:
+        for job_id in (own.job_id, competitor.job_id, ready.job_id):
+            job = await writer.get(ImportJob, job_id)
+            assert job is not None
+            job.created_at = cutoff - timedelta(minutes=5)
+            if job_id == competitor.job_id:
+                job.status = ImportJobStatus.PROCESSING
+
+    async with UnitOfWork(sessions) as locked:
+        assert await locked.import_jobs.get_by_id_for_update(own.job_id) is not None
+        assert await import_jobs.expire_stale_imports(older_than=cutoff, limit=10) == 1
+        assert (await import_jobs.get(own.job_id, organization_id)).status is ImportJobStatus.PENDING
+
+    assert await import_jobs.expire_stale_imports(older_than=cutoff, limit=10) == 1
+    assert await import_jobs.expire_stale_imports(older_than=cutoff, limit=10) == 0
+    for job_id in (own.job_id, competitor.job_id):
+        assert not await import_jobs.apply_collection_result(success(job_id))
+        details = await import_jobs.get(job_id, organization_id)
+        assert details.status is ImportJobStatus.FAILED
+        assert details.error_code == "collection_timeout"
+    assert (await import_jobs.get(ready.job_id, organization_id)).status is ImportJobStatus.READY_FOR_REVIEW
+    assert (await import_jobs.get(fresh.job_id, organization_id)).status is ImportJobStatus.PENDING
+    assert (await products.start_own_product(organization_id, URL)).job_id != own.job_id
+    replacement = await competitor_imports.start_competitor_import(organization_id, product_id, URL)
+    assert replacement.job_id != competitor.job_id
 
 
 @pytest.mark.parametrize("distinct_jobs", [False, True])

@@ -3,13 +3,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import TypeAdapter
-
 from monitoring_service.contracts.collection import (
-    CollectionCompletedV1,
     CollectionRequestedPayloadV1,
     ImportDraftV1,
-    Price,
 )
 from monitoring_service.db.models.import_job import (
     ImportJob,
@@ -25,10 +21,9 @@ from monitoring_service.exceptions.domain_exceptions import (
     ImportTypeSupportedError,
     ProductUrlAlreadyExists,
 )
-from monitoring_service.services.import_dto import ImportJobDetails, ImportJobResult
+from monitoring_service.services.import_dto import ImportJobResult
+from monitoring_service.services.import_validation import validate_import_confirmation
 from monitoring_service.url_normalization import normalize_product_url
-
-_price_adapter = TypeAdapter[Decimal](Price)
 
 
 @dataclass(frozen=True)
@@ -39,22 +34,9 @@ class ConfirmOwnProductCommand:
     source: str | None = None
 
     def __post_init__(self) -> None:
-        _price_adapter.validate_python(self.price, strict=True)
-
-        for label, value, limit in (
-            ("Name", self.name, 128),
-            ("Article", self.article, 55),
-            ("Source", self.source, 50),
-        ):
-            if value is not None and (
-                not value.strip() or "\x00" in value or len(value) > limit
-            ):
-                raise ValueError(
-                    f"{label} must be non-blank, contain no NUL characters, "
-                    f"and be at most {limit} characters."
-                )
-        if self.article is not None and self.source is None:
-            raise ValueError("Source is required when article is provided.")
+        validate_import_confirmation(
+            name=self.name, price=self.price, article=self.article, source=self.source
+        )
 
 
 class ProductImportService:
@@ -117,92 +99,6 @@ class ProductImportService:
             result = ImportJobResult(job_id=created_job.id, status=created_job.status)
             await work.commit()
             return result
-
-    async def apply_collection_result(self, event: CollectionCompletedV1) -> bool:
-
-        if event.job_kind != "IMPORT_JOB":
-            raise ValueError("Expected IMPORT_JOB result")
-
-        async with self._uow_factory() as work:
-            is_new = await work.inbox.try_add(
-                event_id=event.message_id, event_type="collection.completed"
-            )
-
-            if not is_new:
-                return False
-
-            existed_job = await work.import_jobs.get_by_id_for_update(event.job_id)
-            if existed_job is None:
-                raise ImportJobNotFoundError(event.job_id)
-
-            if existed_job.status != ImportJobStatus.PENDING:
-                await work.commit()
-                return False
-
-            if event.status == "FAILED":
-                existed_job.error_code = event.error.code
-                existed_job.error_message = event.error.message
-                existed_job.status = ImportJobStatus.FAILED
-
-            elif event.data.availability_status != "AVAILABLE":
-                existed_job.error_code = "product_unavailable"
-                existed_job.status = ImportJobStatus.FAILED
-
-            elif event.data.currency != "RUB":
-                existed_job.error_code = "unsupported_currency"
-                existed_job.status = ImportJobStatus.FAILED
-
-            else:
-                draft_data = ImportDraftV1(
-                    name=event.data.name,
-                    price=event.data.price,
-                    currency=event.data.currency,
-                    article=event.data.article,
-                    source=event.data.source,
-                )
-                existed_job.status = ImportJobStatus.READY_FOR_REVIEW
-                existed_job.draft_data = draft_data.model_dump(mode="json")
-                existed_job.result_observed_at = event.completed_at
-
-            await work.commit()
-            return True
-
-    async def get(self, job_id: UUID, organization_id: UUID) -> ImportJobDetails:
-        async with self._uow_factory() as work:
-            job = await work.import_jobs.get_by_id_for_organization(
-                organization_id=organization_id, job_id=job_id
-            )
-
-            if job is None:
-                raise ImportJobNotFoundError(job_id)
-
-            match job.status:
-                case ImportJobStatus.PENDING | ImportJobStatus.PROCESSING:
-                    return ImportJobDetails(
-                        job_id=job.id,
-                        status=job.status,
-                    )
-
-                case ImportJobStatus.READY_FOR_REVIEW:
-                    return ImportJobDetails(
-                        job_id=job.id,
-                        status=job.status,
-                        draft_data=ImportDraftV1.model_validate(job.draft_data),
-                    )
-
-                case ImportJobStatus.COMPLETED:
-                    return ImportJobDetails(
-                        job_id=job.id,
-                        status=job.status,
-                        created_product_id=job.created_product_id,
-                    )
-
-                case ImportJobStatus.FAILED:
-                    return ImportJobDetails(
-                        job_id=job.id,
-                        status=job.status,
-                        error_code=job.error_code,
-                    )
 
     async def confirm(
         self,

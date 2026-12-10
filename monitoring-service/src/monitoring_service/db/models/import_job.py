@@ -39,6 +39,9 @@ class ImportJobStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
 
+
+IMPORT_AWAITING_RESULT_PREDICATE = "status IN ('pending', 'processing')"
+
 class ImportJob(
     Base,
     UuidPrimaryKeyMixin,
@@ -162,6 +165,12 @@ class ImportJob(
             "status",
             "created_at",
             "id",
+        ),
+        Index(
+            "idx_import_jobs_awaiting_result_created",
+            "created_at",
+            "id",
+            postgresql_where=text(IMPORT_AWAITING_RESULT_PREDICATE),
         ),
         Index(
             "uq_import_jobs_active_own_url",

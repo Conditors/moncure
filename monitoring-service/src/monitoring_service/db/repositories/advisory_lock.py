@@ -47,3 +47,16 @@ class PostgresAdvisoryLock:
     
     
         await self._acquire(key_bytes)
+
+    async def acquire_collection_batch(
+        self,
+        organization_id: UUID,
+        product_id: UUID,
+    ) -> None:
+        key_bytes = (
+            b"monitoring-service:collection-product:v1\x00"
+            + organization_id.bytes
+            + product_id.bytes
+        )
+
+        await self._acquire(key_bytes)

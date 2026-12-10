@@ -29,6 +29,7 @@ from monitoring_service.exceptions.domain_exceptions import (
     ImportJobNotFoundError,
     ProductUrlAlreadyExists,
 )
+from monitoring_service.services.import_job import ImportJobService
 from monitoring_service.services.product_import import (
     ConfirmOwnProductCommand,
     ProductImportService,
@@ -81,6 +82,7 @@ def failure(job_id: UUID) -> CollectionFailedV1:
 async def test_own_import_full_flow_and_tenant_scope(engine: AsyncEngine) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id, other_organization_id = uuid4(), uuid4()
     original_url = "HTTPS://Example.COM:443/item#fragment"
 
@@ -96,7 +98,7 @@ async def test_own_import_full_flow_and_tenant_scope(engine: AsyncEngine) -> Non
     with pytest.raises(ImportJobImpossibleUpdateError):
         await service.confirm(organization_id, first.job_id, COMMAND)
     with pytest.raises(ImportJobNotFoundError):
-        await service.get(first.job_id, other_organization_id)
+        await import_jobs.get(first.job_id, other_organization_id)
     with pytest.raises(ImportJobNotFoundError):
         await service.confirm(other_organization_id, first.job_id, COMMAND)
 
@@ -104,9 +106,9 @@ async def test_own_import_full_flow_and_tenant_scope(engine: AsyncEngine) -> Non
     assert other.job_id != first.job_id
 
     event = success(first.job_id)
-    assert await service.apply_collection_result(event) is True
-    assert await service.apply_collection_result(event) is False
-    details = await service.get(first.job_id, organization_id)
+    assert await import_jobs.apply_collection_result(event) is True
+    assert await import_jobs.apply_collection_result(event) is False
+    details = await import_jobs.get(first.job_id, organization_id)
     assert details.status is ImportJobStatus.READY_FOR_REVIEW
     assert details.draft_data is not None and details.draft_data.price == Decimal(10)
 
@@ -116,7 +118,7 @@ async def test_own_import_full_flow_and_tenant_scope(engine: AsyncEngine) -> Non
     )
     assert product_id == repeated
     assert (
-        await service.get(first.job_id, organization_id)
+        await import_jobs.get(first.job_id, organization_id)
     ).created_product_id == product_id
     with pytest.raises(ProductUrlAlreadyExists):
         await service.start_own_product(organization_id, URL)
@@ -180,14 +182,15 @@ async def test_concurrent_delivery_only_applies_one_result(
 ) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id = uuid4()
     job_id = (await service.start_own_product(organization_id, URL)).job_id
     first = success(job_id)
     second = first if duplicate else failure(job_id)
 
     applied_first, applied_second = await asyncio.gather(
-        service.apply_collection_result(first),
-        service.apply_collection_result(second),
+        import_jobs.apply_collection_result(first),
+        import_jobs.apply_collection_result(second),
     )
     assert applied_first != applied_second
 
@@ -226,12 +229,13 @@ async def test_nonconfirmable_result_fails_and_allows_a_new_start(
 ) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id = uuid4()
     first = await service.start_own_product(organization_id, URL)
-    assert await service.apply_collection_result(
+    assert await import_jobs.apply_collection_result(
         success(first.job_id, currency=currency, availability=availability)
     )
-    details = await service.get(first.job_id, organization_id)
+    details = await import_jobs.get(first.job_id, organization_id)
     assert details.status is ImportJobStatus.FAILED
     assert details.error_code == error_code and details.draft_data is None
     with pytest.raises(ImportJobImpossibleUpdateError):
@@ -243,10 +247,10 @@ async def test_nonconfirmable_result_fails_and_allows_a_new_start(
 
 async def test_unknown_job_rolls_back_new_inbox_record(engine: AsyncEngine) -> None:
     sessions = async_sessionmaker(engine)
-    service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     event = success(uuid4())
     with pytest.raises(ImportJobNotFoundError):
-        await service.apply_collection_result(event)
+        await import_jobs.apply_collection_result(event)
     async with sessions() as reader:
         assert await reader.get(RabbitMqInbox, event.message_id) is None
 
@@ -256,9 +260,10 @@ async def test_start_waits_for_confirm_and_cannot_create_redundant_import(
 ) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id = uuid4()
     job_id = (await service.start_own_product(organization_id, URL)).job_id
-    assert await service.apply_collection_result(success(job_id))
+    assert await import_jobs.apply_collection_result(success(job_id))
     ready_to_commit: asyncio.Future[int] = asyncio.Future()
     started: asyncio.Future[int] = asyncio.Future()
     release_commit = asyncio.Event()
@@ -308,9 +313,10 @@ async def test_confirmation_failure_rolls_back_flushed_product(
 ) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id = uuid4()
     job_id = (await service.start_own_product(organization_id, URL)).job_id
-    assert await service.apply_collection_result(success(job_id))
+    assert await import_jobs.apply_collection_result(success(job_id))
 
     class FailingCommit(UnitOfWork):
         async def commit(self) -> None:
@@ -338,6 +344,7 @@ async def test_start_retries_when_conflicting_import_failed_before_lookup(
 ) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id = uuid4()
     first = await service.start_own_product(organization_id, URL)
 
@@ -345,7 +352,7 @@ async def test_start_retries_when_conflicting_import_failed_before_lookup(
         async def get_active_own_by_url(
             self, organization_id: UUID, normalized_url: str
         ) -> ImportJob | None:
-            assert await service.apply_collection_result(failure(first.job_id))
+            assert await import_jobs.apply_collection_result(failure(first.job_id))
             return await super().get_active_own_by_url(organization_id, normalized_url)
 
     class RacingStart(UnitOfWork):
@@ -360,7 +367,7 @@ async def test_start_retries_when_conflicting_import_failed_before_lookup(
     assert second.job_id != first.job_id
     assert second.status is ImportJobStatus.PENDING
     assert (
-        await service.get(first.job_id, organization_id)
+        await import_jobs.get(first.job_id, organization_id)
     ).status is ImportJobStatus.FAILED
 
     async with sessions() as reader:
@@ -377,6 +384,7 @@ async def test_collector_result_can_be_retried_after_rollback(
 ) -> None:
     sessions = async_sessionmaker(engine)
     service = ProductImportService(lambda: UnitOfWork(sessions))
+    import_jobs = ImportJobService(lambda: UnitOfWork(sessions))
     organization_id = uuid4()
     job_id = (await service.start_own_product(organization_id, URL)).job_id
     event = success(job_id)
@@ -386,16 +394,16 @@ async def test_collector_result_can_be_retried_after_rollback(
             await self.flush()
             raise RuntimeError("injected failure after flush")
 
-    failing = ProductImportService(lambda: FailingCommit(sessions))
+    failing = ImportJobService(lambda: FailingCommit(sessions))
     with pytest.raises(RuntimeError, match="injected failure after flush"):
         await failing.apply_collection_result(event)
 
     async with sessions() as reader:
         assert await reader.get(RabbitMqInbox, event.message_id) is None
     assert (
-        await service.get(job_id, organization_id)
+        await import_jobs.get(job_id, organization_id)
     ).status is ImportJobStatus.PENDING
-    assert await service.apply_collection_result(event)
+    assert await import_jobs.apply_collection_result(event)
     assert (
-        await service.get(job_id, organization_id)
+        await import_jobs.get(job_id, organization_id)
     ).status is ImportJobStatus.READY_FOR_REVIEW
