@@ -430,6 +430,48 @@ async def test_expire_batch_closes_unfinished_jobs_at_deadline(
         assert expired.completed_at == deadline
 
 
+async def test_expiration_sweep_closes_batch_without_collector_result(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    organization_id, product_id, _ = await seed_product(engine, active=1)
+    sessions = async_sessionmaker(engine)
+    timeout = timedelta(minutes=10)
+    service = CompetitorPriceUpdateService(
+        lambda: UnitOfWork(sessions), batch_timeout=timeout
+    )
+    started = await service.start_manual_update(organization_id, product_id, uuid4())
+    assert started.batch_id is not None
+
+    created_at = datetime(2000, 1, 1, tzinfo=UTC)
+    async with sessions.begin() as writer:
+        batch = await writer.get(CollectionBatch, started.batch_id)
+        assert batch is not None
+        batch.created_at = created_at
+
+    clock = Mock()
+    clock.now.return_value = created_at + timeout - timedelta(seconds=1)
+    monkeypatch.setattr(
+        "monitoring_service.services.competitor_price_update.datetime", clock
+    )
+    assert await service.expire_stale_batches(limit=1) == 0
+
+    clock.now.return_value = created_at + timeout
+    assert await service.expire_stale_batches(limit=1) == 1
+    assert await service.expire_stale_batches(limit=1) == 0
+
+    async with sessions() as reader:
+        batch = await reader.get(CollectionBatch, started.batch_id)
+        assert batch is not None and batch.status == CollectionBatchStatus.FAILED
+        assert (batch.completed_jobs, batch.failed_jobs) == (1, 1)
+        job = (
+            await reader.scalars(
+                select(CollectionJob).where(CollectionJob.batch_id == started.batch_id)
+            )
+        ).one()
+        assert job.status == CollectionJobStatus.FAILED
+        assert job.error_code == "collection_timeout"
+
+
 @pytest_asyncio.fixture
 async def broker_engine() -> AsyncIterator[AsyncEngine]:
     database = os.getenv("MONITORING_TEST_RABBITMQ_POSTGRES_DB")
@@ -538,3 +580,62 @@ async def test_collector_commands_are_delivered_after_routing_is_restored(
             )
         ).all()
         assert set(published_ids) == set(event_ids.values())
+
+
+async def test_retry_publish_waits_for_rabbitmq_binding(
+    broker_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from monitoring_service.rabbitmq import retry
+    from monitoring_service.rabbitmq.connection import connect_rabbitmq, declare_channel
+    from monitoring_service.rabbitmq.publisher import publish_message
+    from monitoring_service.rabbitmq.topology.collections import (
+        COLLECTION_COMPLETED_RETRY_ROUTING_KEY,
+        declare_collections_retry_exchange,
+    )
+
+    connection = await connect_rabbitmq()
+    async with connection:
+        channel = await declare_channel(connection)
+        incoming = await channel.declare_queue(exclusive=True)
+        retry_queue = await channel.declare_queue(exclusive=True)
+        retry_exchange = await declare_collections_retry_exchange(channel)
+        event_id = str(uuid4())
+        body = b"collector result"
+        await publish_message(
+            exchange=channel.default_exchange,
+            routing_key=incoming.name,
+            body=body,
+            message_id=event_id,
+            correlation_id=event_id,
+            headers={"x-retry-count": 2},
+        )
+        original = await incoming.get(timeout=5)
+        assert original is not None
+
+        async def restore_binding(_: int) -> None:
+            assert not original.processed
+            await retry_queue.bind(
+                retry_exchange, routing_key=COLLECTION_COMPLETED_RETRY_ROUTING_KEY
+            )
+
+        sleep = AsyncMock(side_effect=restore_binding)
+        monkeypatch.setattr(retry, "asyncio", Mock(sleep=sleep))
+        async with asyncio.timeout(10):
+            await retry.retry_or_send_to_dlq(
+                original,
+                retry_exchange,
+                COLLECTION_COMPLETED_RETRY_ROUTING_KEY,
+                event_id=event_id,
+                correlation_id=event_id,
+                max_retry_attempts=3,
+            )
+
+        sleep.assert_awaited_once_with(1)
+        assert original.processed
+        redelivery = await retry_queue.get(timeout=5)
+        assert redelivery is not None
+        assert redelivery.body == body and redelivery.message_id == event_id
+        assert redelivery.headers["x-retry-count"] == 3
+        await redelivery.ack()
+        assert await incoming.get(timeout=5, fail=False) is None
+        assert await retry_queue.get(timeout=5, fail=False) is None

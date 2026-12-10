@@ -1,4 +1,5 @@
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -39,4 +40,19 @@ class CollectionBatchRepository:
         batch = await self._session.execute(statement)
         return batch.scalar_one_or_none()
 
+    async def list_expired_ids(self, older_than: datetime, limit: int) -> list[UUID]:
+        statement = (
+            select(CollectionBatch.id)
+            .where(
+                (CollectionBatch.created_at <= older_than),
+                (CollectionBatch.status.in_(
+                    (CollectionBatchStatus.PENDING, CollectionBatchStatus.PROCESSING)
+                    )
+                ),
+            )
+            .order_by(CollectionBatch.created_at, CollectionBatch.id)
+            .limit(limit)
+        )
+        ids = await self._session.execute(statement)
+        return list(ids.scalars().all())
     

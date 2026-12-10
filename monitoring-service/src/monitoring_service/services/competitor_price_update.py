@@ -307,3 +307,16 @@ class CompetitorPriceUpdateService:
                 )
             )
 
+    async def expire_stale_batches(self, limit: int) -> int:
+        expire_count = 0
+        older_than = datetime.now(UTC) - self._batch_timeout
+
+        async with self._uow_factory() as work:
+            batch_ids = await work.collection_batches.list_expired_ids(older_than, limit)
+
+        for batch_id in batch_ids:
+            is_expire = await self.expire_batch(batch_id)
+            if is_expire:
+                expire_count += 1
+
+        return expire_count

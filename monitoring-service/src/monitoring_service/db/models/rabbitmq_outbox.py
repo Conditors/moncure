@@ -1,4 +1,3 @@
-
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -16,6 +15,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from monitoring_service.db.models.base import Base
+
 
 class RabbitMqOutbox(Base):
     __tablename__ = "rabbitmq_outbox_events"
@@ -39,19 +39,26 @@ class RabbitMqOutbox(Base):
         server_default=func.now(),
         nullable=False,
     )
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failure_code: Mapped[str | None] = mapped_column(String(50))
 
     __table_args__ = (
         CheckConstraint(
             "schema_version > 0",
             name="ck_rabbitmq_outbox_schema_version",
         ),
+        CheckConstraint(
+            "(failed_at IS NULL) = (failure_code IS NULL) "
+            "AND (failed_at IS NULL OR published_at IS NULL)",
+            name="ck_rabbitmq_outbox_failure_state",
+        ),
         Index(
             "idx_rabbitmq_outbox_unpublished",
             "occurred_at",
             "event_id",
-            postgresql_where=text("published_at IS NULL"),
+            postgresql_where=text("published_at IS NULL AND failed_at IS NULL"),
         ),
     )
-
-

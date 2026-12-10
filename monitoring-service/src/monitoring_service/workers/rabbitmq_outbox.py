@@ -1,22 +1,22 @@
 import asyncio
 import logging
-from datetime import datetime, UTC
-
-from aio_pika.exceptions import AMQPError
-from aio_pika.abc import AbstractExchange
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+
+from aio_pika.abc import AbstractExchange
+from aio_pika.exceptions import AMQPError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 
-from monitoring_service.contracts.collection import CollectionRequestedPayloadV1, CollectionRequestedV1
-from monitoring_service.contracts.competitor_prices import CompetitorPricesUpdatedPayloadV1, CompetitorPricesUpdatedV1
-from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
 from monitoring_service.db.errors import is_retryable_database_error
 from monitoring_service.db.uow import UnitOfWork
+from monitoring_service.rabbitmq.outbox_payload import (
+    OutboxSerializationError,
+    serialize_outbox_event,
+)
 from monitoring_service.rabbitmq.publisher import publish_message
 
 logger = logging.getLogger(__name__)
-
 
 
 class RabbitMqOutoxPublisher:
@@ -29,56 +29,36 @@ class RabbitMqOutoxPublisher:
         self._uow_factory = uow_factory
         self._exchanges_by_event_type = exchanges_by_event_type
         self._batch_size = batch_size
-        
 
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
-
-
-    def _serialize_event(self, event: RabbitMqOutbox):
-        envelope: CollectionRequestedV1 | CompetitorPricesUpdatedV1
-        match event.event_type:
-            case "collection.requested":
-                collection_payload = CollectionRequestedPayloadV1.model_validate(event.payload)
-                envelope = CollectionRequestedV1(
-                    message_id=event.event_id,
-                    contract_version=event.schema_version,
-                    job_id=collection_payload.job_id,
-                    job_kind=collection_payload.job_kind,
-                    url=collection_payload.url,
-                    requested_at=event.occurred_at
-                )
-
-            case "product.competitor_prices_updated":
-                pricing_payload = CompetitorPricesUpdatedPayloadV1.model_validate(event.payload)
-                envelope = CompetitorPricesUpdatedV1(
-                    message_id=event.event_id,
-                    contract_version=event.schema_version,
-                    organization_id=pricing_payload.organization_id,
-                    product_id=pricing_payload.product_id,
-                    prices_version=pricing_payload.prices_version,
-                    occurred_at=event.occurred_at,
-                )
-
-            case unsupported_event_type:
-                raise ValueError(f"Unsupported RabbitMQ outbox event type: {unsupported_event_type}")
-
-        return envelope.model_dump_json().encode("utf-8")
-
 
     async def publish_batch(self) -> int:
         async with self._uow_factory() as work:
             events = await work.outbox.get_unpublished_batch(self._batch_size)
             published_count = 0
             for event in events:
-                body = self._serialize_event(event)
+                try:
+                    body = serialize_outbox_event(event)
+                except OutboxSerializationError as error:
+                    event.failed_at = datetime.now(UTC)
+                    event.failure_code = error.code
+                    logger.error(
+                        "outbox.event_failed",
+                        extra={
+                            "event_id": event.event_id,
+                            "event_type": event.event_type,
+                            "failure_code": error.code,
+                        },
+                    )
+                    continue
 
                 exchange = self._exchanges_by_event_type.get(event.event_type)
                 if exchange is None:
                     raise ValueError(
                         f"No RabbitMQ exchange configured for event type: {event.event_type}"
                     )
-                try:    
+                try:
                     await publish_message(
                         exchange=exchange,
                         routing_key=event.event_type,
@@ -95,6 +75,7 @@ class RabbitMqOutoxPublisher:
             await work.commit()
 
         return published_count
+
 
 class RabbitMqOutboxWorker:
     def __init__(
@@ -118,7 +99,7 @@ class RabbitMqOutboxWorker:
         publisher = RabbitMqOutoxPublisher(
             uow_factory=self._uow_factory,
             exchanges_by_event_type=self._exchanges_by_event_type,
-            batch_size=self._batch_size
+            batch_size=self._batch_size,
         )
         while True:
             try:
