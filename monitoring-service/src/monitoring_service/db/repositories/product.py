@@ -1,4 +1,5 @@
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -58,3 +59,35 @@ class ProductRepository:
         result = await self._session.execute(statement)
         new_version = result.scalar_one()
         return new_version
+
+    async def set_next_refresh_at_if_unset(
+        self,
+        organization_id: UUID,
+        product_id: UUID,
+        next_refresh_at: datetime,
+    ) -> None:
+        statement = (
+            update(Product)
+            .where(
+                (Product.organization_id == organization_id),
+                (Product.id == product_id),
+                (Product.next_refresh_at.is_(None))
+            )
+            .values(next_refresh_at=next_refresh_at)
+        )
+
+        await self._session.execute(statement)
+
+    async def list_products_for_refresh(self, now: datetime, limit: int) -> list[tuple[UUID, UUID]]:
+        statement = (
+            select(Product.organization_id, Product.id)
+            .where(Product.next_refresh_at <= now)
+            .order_by(Product.next_refresh_at, Product.id)
+            .limit(limit)
+        )
+        products = await self._session.execute(statement)
+        return [
+            (organization_id, product_id)
+            for organization_id, product_id in products.all()
+        ]
+

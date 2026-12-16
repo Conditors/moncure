@@ -18,6 +18,7 @@ from monitoring_service.exceptions.domain_exceptions import (
     ImportTypeSupportedError,
     ProductNotFoundError,
 )
+from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.import_dto import ImportJobResult
 from monitoring_service.services.import_validation import validate_import_confirmation
 from monitoring_service.url_normalization import normalize_product_url
@@ -192,6 +193,9 @@ class CompetitorImportService:
             work.competitors.add(offer)
 
             await work.flush()
+
+            next_refresh_at = calculate_next_refresh_at(organization_id, target_product_id, datetime.now(UTC))
+            await work.products.set_next_refresh_at_if_unset(organization_id, target_product_id, next_refresh_at)
 
             competitor_offer_id = offer.id
             job_for_update.created_competitor_offer_id = competitor_offer_id

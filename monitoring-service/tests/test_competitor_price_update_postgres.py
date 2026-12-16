@@ -23,6 +23,7 @@ from monitoring_service.contracts.collection import CollectionRequestedV1
 from monitoring_service.db.models import (
     CollectionBatch,
     CollectionBatchStatus,
+    CollectionBatchTriggerType,
     CollectionJob,
     CollectionJobStatus,
     CompetitorOffer,
@@ -41,6 +42,7 @@ from monitoring_service.rabbitmq.topology.collections import (
     declare_collection_requested_queue,
     declare_collections_exchange,
 )
+from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.competitor_price_update import (
     CompetitorPriceUpdateService,
 )
@@ -145,6 +147,63 @@ async def test_concurrent_starts_create_one_batch_and_three_commands(
                 "job_kind": "COLLECTION_JOB",
                 "url": urls[job.competitor_offer_id],
             }
+
+
+@pytest.mark.parametrize(("minutes_from_slot", "days_until_slot"), [(-60, 0), (-10, 1), (10, 1)])
+async def test_scheduled_start_preserves_daily_slot_after_downtime(
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    minutes_from_slot: int,
+    days_until_slot: int,
+) -> None:
+    monkeypatch.setattr(get_settings(), "scheduled_refresh_min_interval_seconds", 3600)
+    organization_id, product_id, _ = await seed_product(engine, active=4)
+    sessions = async_sessionmaker(engine)
+    service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+    slot = calculate_next_refresh_at(
+        organization_id, product_id, datetime(2026, 12, 12, tzinfo=UTC)
+    )
+    now = slot + timedelta(minutes=minutes_from_slot)
+    overdue_slot = slot - timedelta(days=3)
+    async with sessions.begin() as writer:
+        product = await writer.get(Product, product_id)
+        assert product is not None
+        product.next_refresh_at = overdue_slot
+
+    deferred = await service.start_scheduled_update(
+        organization_id, product_id, uuid4(), now=now, available_jobs=3
+    )
+    assert deferred.outcome == "insufficient_budget"
+    assert deferred.required_jobs == 4
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None and product.next_refresh_at == overdue_slot
+        assert await reader.scalar(
+            select(CollectionBatch.id).where(CollectionBatch.product_id == product_id)
+        ) is None
+
+    started = await service.start_scheduled_update(
+        organization_id, product_id, uuid4(), now=now, available_jobs=4
+    )
+    assert started.outcome == "created"
+    assert started.required_jobs == 4 and started.batch_id is not None
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None
+        assert product.next_refresh_at == slot + timedelta(days=days_until_slot)
+        batch = await reader.get(CollectionBatch, started.batch_id)
+        assert batch is not None and batch.trigger_type == CollectionBatchTriggerType.SCHEDULED
+        job_ids = (
+            await reader.scalars(
+                select(CollectionJob.id).where(CollectionJob.batch_id == started.batch_id)
+            )
+        ).all()
+        events = (
+            await reader.scalars(
+                select(RabbitMqOutbox).where(RabbitMqOutbox.aggregate_id.in_(job_ids))
+            )
+        ).all()
+        assert len(job_ids) == len(events) == 4
 
 
 async def test_no_active_offers_skips_batch_creation(engine: AsyncEngine) -> None:

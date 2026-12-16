@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     max_retry_attempts: int = Field(default=3, gt=0)
     import_collection_timeout_seconds: int = Field(default=900, gt=0)
     collection_batch_timeout_seconds: int = Field(default=900, gt=0)
+    scheduled_refresh_min_interval_seconds: int = Field(default=3600, gt=0)
 
     @property
     def postgres_url(self) -> URL:

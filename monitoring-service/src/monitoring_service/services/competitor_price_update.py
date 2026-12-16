@@ -20,7 +20,7 @@ from monitoring_service.db.models.collection_jobs import (
     CollectionJob,
     CollectionJobStatus,
 )
-from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus
+from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus, CompetitorOffer
 from monitoring_service.db.models.price_observations import PriceObservation
 from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
 from monitoring_service.db.uow import UnitOfWork
@@ -29,6 +29,7 @@ from monitoring_service.exceptions.domain_exceptions import (
     CollectionJobNotFoundError,
     ProductNotFoundError,
 )
+from monitoring_service.refresh_schedule import calculate_next_refresh_at
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,15 @@ class StartManualUpdateResult:
     outcome: Literal["created", "already_running", "no_active_offers"]
     batch_id: UUID | None = None
     status: CollectionBatchStatus | None = None
+
+@dataclass(frozen=True)
+class StartScheduleUpdateResult:
+    outcome: Literal[
+        "created", "not_due", "already_running", 
+        "no_active_offers", "insufficient_budget"
+    ]
+    batch_id: UUID | None = None
+    required_jobs: int = 0
 
 
 class CompetitorPriceUpdateService:
@@ -86,52 +96,138 @@ class CompetitorPriceUpdateService:
             if not offers:
                 return StartManualUpdateResult(outcome="no_active_offers")
 
-            candidate = CollectionBatch(
+            batch = await self._create_batch(
+                work=work,
                 request_id=request_id,
                 organization_id=organization_id,
                 product_id=product_id,
+                offers=offers,
                 trigger_type=CollectionBatchTriggerType.MANUAL,
-                total_jobs=len(offers),
             )
 
-            work.collection_batches.add(candidate)
-            await work.flush()
-
-            jobs = [
-                CollectionJob(
-                    organization_id=organization_id,
-                    product_id=product_id,
-                    batch_id=candidate.id,
-                    competitor_offer_id=offer.id,
-                )
-                for offer in offers
-            ]
-
-            work.collection_job.add_many(jobs)
-            await work.flush()
-
-            for job, offer in zip(jobs, offers, strict=True):
-                payload = CollectionRequestedPayloadV1(
-                    job_id=job.id,
-                    job_kind="COLLECTION_JOB",
-                    url=offer.normalized_url,
-                )
-
-                work.outbox.add(
-                    RabbitMqOutbox(
-                        aggregate_type="collection_job",
-                        aggregate_id=job.id,
-                        event_type="collection.requested",
-                        schema_version=1,
-                        payload=payload.model_dump(mode="json"),
-                    )
-                )
-
             result = StartManualUpdateResult(
-                outcome="created", batch_id=candidate.id, status=candidate.status
+                outcome="created", batch_id=batch.id, status=batch.status
             )
             await work.commit()
             return result
+
+    async def start_scheduled_update(
+        self, 
+        organization_id: UUID, 
+        product_id: UUID,
+        request_id: UUID,
+        now: datetime,
+        available_jobs: int,
+    ) -> StartScheduleUpdateResult:
+        async with self._uow_factory() as work:
+
+            await work.advisory_lock.acquire_collection_batch(
+                organization_id=organization_id, product_id=product_id
+            )
+            
+            product = await work.products.get_by_id(
+                organization_id=organization_id, product_id=product_id,
+            )
+
+            if product is None:
+                raise ProductNotFoundError(product_id)
+
+            if product.next_refresh_at is None or product.next_refresh_at > now:
+                return StartScheduleUpdateResult(outcome="not_due")
+
+            batch = await work.collection_batches.get_active_by_product(
+                organization_id=organization_id, product_id=product_id,
+            )
+
+            if batch is not None:
+                return StartScheduleUpdateResult(outcome="already_running", batch_id=batch.id)
+
+            offers = await work.competitors.list_active_by_product(
+                organization_id=organization_id,
+                product_id=product_id,
+            )
+           
+            if not offers:
+                product.next_refresh_at = None
+                await work.commit()
+                return StartScheduleUpdateResult(outcome="no_active_offers")
+
+            if len(offers) > available_jobs:
+                return StartScheduleUpdateResult(outcome="insufficient_budget", required_jobs=len(offers))
+
+            batch = await self._create_batch(
+                work=work,
+                request_id=request_id,
+                organization_id=organization_id,
+                product_id=product_id,
+                offers=offers,
+                trigger_type=CollectionBatchTriggerType.SCHEDULED,
+            )
+
+            earliest_refresh_at = now.astimezone(UTC) + timedelta(
+                seconds=get_settings().scheduled_refresh_min_interval_seconds
+            )
+            product.next_refresh_at = calculate_next_refresh_at(
+                organization_id, product_id, earliest_refresh_at - datetime.resolution
+            )
+            
+            result = StartScheduleUpdateResult(
+                outcome="created", batch_id=batch.id, required_jobs=batch.total_jobs
+            )
+            await work.commit()
+            return result
+
+    async def _create_batch(
+        self, 
+        work: UnitOfWork,
+        request_id: UUID,
+        organization_id: UUID,
+        product_id: UUID,
+        offers: list[CompetitorOffer],
+        trigger_type: CollectionBatchTriggerType,
+    ) -> CollectionBatch:
+        candidate = CollectionBatch(
+            request_id=request_id,
+            organization_id=organization_id,
+            product_id=product_id,
+            trigger_type=trigger_type,
+            total_jobs=len(offers),
+        )
+        
+        work.collection_batches.add(candidate)
+        await work.flush()
+        
+        jobs = [
+            CollectionJob(
+                organization_id=organization_id,
+                product_id=product_id,
+                batch_id=candidate.id,
+                competitor_offer_id=offer.id,
+            )
+            for offer in offers
+        ]
+        
+        work.collection_job.add_many(jobs)
+        await work.flush()
+        
+        for job, offer in zip(jobs, offers, strict=True):
+            payload = CollectionRequestedPayloadV1(
+                job_id=job.id,
+                job_kind="COLLECTION_JOB",
+                url=offer.normalized_url,
+            )
+        
+            work.outbox.add(
+                RabbitMqOutbox(
+                    aggregate_type="collection_job",
+                    aggregate_id=job.id,
+                    event_type="collection.requested",
+                    schema_version=1,
+                    payload=payload.model_dump(mode="json"),
+                )
+            )
+
+        return candidate
 
     async def apply_collection_result(self, event: CollectionCompletedV1) -> bool:
         if event.job_kind != "COLLECTION_JOB":
