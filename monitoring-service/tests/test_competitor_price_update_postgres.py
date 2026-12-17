@@ -31,6 +31,7 @@ from monitoring_service.db.models import (
     Product,
     RabbitMqInbox,
     RabbitMqOutbox,
+    SchedulerBreakerCondition,
 )
 from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus
 from monitoring_service.db.repositories.rabbitmq_outbox import RabbitMQOutboxRepository
@@ -45,6 +46,10 @@ from monitoring_service.rabbitmq.topology.collections import (
 from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.competitor_price_update import (
     CompetitorPriceUpdateService,
+)
+from monitoring_service.services.outbox_recovery import (
+    OutboxRecoveryError,
+    requeue_failed_event,
 )
 from monitoring_service.workers.rabbitmq_outbox import RabbitMqOutoxPublisher
 from tests.test_product_import_postgres import failure, success
@@ -90,6 +95,125 @@ async def seed_product(
             if is_active:
                 active_urls[offer_id] = url
     return organization_id, product_id, active_urls
+
+
+async def start_due_product(
+    engine: AsyncEngine, service: CompetitorPriceUpdateService, now: datetime, *, jobs: int
+) -> UUID:
+    organization_id, product_id, _ = await seed_product(engine, active=jobs)
+    async with AsyncSession(engine) as session, session.begin():
+        product = await session.get(Product, product_id)
+        assert product is not None
+        product.next_refresh_at = now - timedelta(hours=1)
+    result = await service.start_scheduled_update(
+        organization_id, product_id, uuid4(), now, jobs
+    )
+    assert result.outcome == "created" and result.batch_id is not None
+    return result.batch_id
+
+
+@pytest.mark.parametrize("timeout_probe", [False, True])
+async def test_breaker_opens_and_only_the_probe_decides_recovery(
+    engine: AsyncEngine, timeout_probe: bool
+) -> None:
+    sessions = async_sessionmaker(engine)
+
+    def create_uow() -> UnitOfWork:
+        return UnitOfWork(sessions)
+
+    timeout = timedelta(seconds=get_settings().collection_batch_timeout_seconds)
+    cooldown = timedelta(seconds=get_settings().breaker_condition_change_interval_seconds)
+    service = CompetitorPriceUpdateService(create_uow, batch_timeout=timeout)
+    now = datetime.now(UTC)
+    closed = SchedulerBreakerCondition.CLOSED
+
+    try:
+        other_id = await start_due_product(engine, service, now, jobs=1)
+        expired_id = await start_due_product(engine, service, now, jobs=3)
+        async with sessions.begin() as writer:
+            batch = await writer.get(CollectionBatch, expired_id)
+            assert batch is not None
+            batch.created_at = now - timeout
+        assert await service.expire_batch(expired_id)
+
+        async with create_uow() as work:
+            breaker = await work.breaker.get_for_update()
+            assert breaker.condition == SchedulerBreakerCondition.OPEN
+            eligible_at = breaker.updated_at + cooldown
+        assert not await service.allow_probe_if_due(now=eligible_at - timedelta(seconds=1))
+        grants = await asyncio.gather(*(service.allow_probe_if_due(now=eligible_at) for _ in range(2)))
+        assert sorted(grants) == [False, True]
+
+        probe_id = await start_due_product(engine, service, now, jobs=1)
+        async with sessions.begin() as writer:
+            other_job = await writer.scalar(select(CollectionJob.id).where(CollectionJob.batch_id == other_id))
+            probe_job = await writer.scalar(select(CollectionJob.id).where(CollectionJob.batch_id == probe_id))
+            probe = await writer.get(CollectionBatch, probe_id)
+            assert probe is not None
+            if timeout_probe:
+                probe.created_at = now - timeout
+        assert other_job is not None and probe_job is not None
+        assert await service.apply_collection_result(success(other_job).model_copy(update={"job_kind": "COLLECTION_JOB"}))
+        async with create_uow() as work:
+            breaker = await work.breaker.get_for_update()
+            assert breaker.condition == SchedulerBreakerCondition.PROBE_RUNNING
+            assert breaker.probe_batch_id == probe_id
+
+        if timeout_probe:
+            assert await service.expire_batch(probe_id)
+        else:
+            event = failure(probe_job).model_copy(update={"job_kind": "COLLECTION_JOB"})
+            assert await service.apply_collection_result(event)
+        async with create_uow() as work:
+            breaker = await work.breaker.get_for_update()
+            expected = SchedulerBreakerCondition.OPEN if timeout_probe else closed
+            assert breaker.condition == expected
+            assert breaker.probe_batch_id is None
+    finally:
+        async with create_uow() as work:
+            breaker = await work.breaker.get_for_update()
+            breaker.condition = closed
+            breaker.probe_batch_id = None
+            await work.commit()
+
+
+async def test_outbox_skips_expired_scheduled_commands_and_keeps_publishing(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(engine)
+
+    def create_uow() -> UnitOfWork:
+        return UnitOfWork(sessions)
+
+    service = CompetitorPriceUpdateService(create_uow)
+    now = datetime.now(UTC)
+    expired_id = await start_due_product(engine, service, now, jobs=1)
+    active_id = await start_due_product(engine, service, now, jobs=1)
+    async with sessions.begin() as writer:
+        batch = await writer.get(CollectionBatch, expired_id)
+        assert batch is not None
+        batch.created_at = now - timedelta(seconds=get_settings().collection_batch_timeout_seconds)
+        events = (await writer.execute(
+            select(CollectionJob.batch_id, RabbitMqOutbox)
+            .join(CollectionJob, CollectionJob.id == RabbitMqOutbox.aggregate_id)
+            .where(CollectionJob.batch_id.in_([expired_id, active_id]))
+        )).all()
+        event_ids = {batch_id: event.event_id for batch_id, event in events}
+        for batch_id, event in events:
+            event.occurred_at = datetime(1999, 1, 1 if batch_id == expired_id else 2, tzinfo=UTC)
+
+    publish = AsyncMock()
+    monkeypatch.setattr("monitoring_service.workers.rabbitmq_outbox.publish_message", publish)
+    publisher = RabbitMqOutoxPublisher(create_uow, {"collection.requested": Mock()}, batch_size=2)
+    assert await publisher.publish_batch() == 1
+    assert publish.await_args is not None
+    assert publish.await_args.kwargs["message_id"] == str(event_ids[active_id])
+    async with sessions() as reader:
+        expired = await reader.get(RabbitMqOutbox, event_ids[expired_id])
+        assert expired is not None and expired.published_at is None
+        assert expired.failed_at is not None and expired.failure_code == "collection_expired"
+    with pytest.raises(OutboxRecoveryError, match="collection_expired"):
+        await requeue_failed_event(create_uow, event_ids[expired_id])
 
 
 async def test_concurrent_starts_create_one_batch_and_three_commands(

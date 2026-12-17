@@ -21,6 +21,8 @@ async def requeue_failed_event(
             raise OutboxRecoveryError("event not found")
         if event.published_at is not None or event.failed_at is None:
             raise OutboxRecoveryError("event must be failed and unpublished")
+        if event.failure_code == "collection_expired":
+            raise OutboxRecoveryError("collection_expired events cannot be requeued")
 
         if replacement_payload is not None:
             event.payload = replacement_payload

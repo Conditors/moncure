@@ -23,12 +23,14 @@ from monitoring_service.db.models.collection_jobs import (
 from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus, CompetitorOffer
 from monitoring_service.db.models.price_observations import PriceObservation
 from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
+from monitoring_service.db.models.schedule_breaker import SchedulerBreakerCondition
 from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.exceptions.domain_exceptions import (
     CollectionBatchNotFoundError,
     CollectionJobNotFoundError,
     ProductNotFoundError,
 )
+from monitoring_service.exceptions.system import ProbeClaimError
 from monitoring_service.refresh_schedule import calculate_next_refresh_at
 
 
@@ -42,7 +44,8 @@ class StartManualUpdateResult:
 class StartScheduleUpdateResult:
     outcome: Literal[
         "created", "not_due", "already_running", 
-        "no_active_offers", "insufficient_budget"
+        "no_active_offers", "insufficient_budget",
+        "breaker_blocked"
     ]
     batch_id: UUID | None = None
     required_jobs: int = 0
@@ -155,6 +158,14 @@ class CompetitorPriceUpdateService:
             if len(offers) > available_jobs:
                 return StartScheduleUpdateResult(outcome="insufficient_budget", required_jobs=len(offers))
 
+            breaker = await work.breaker.get_for_update()
+
+            if breaker.condition in (
+                SchedulerBreakerCondition.OPEN,
+                SchedulerBreakerCondition.PROBE_RUNNING
+            ):
+                return StartScheduleUpdateResult(outcome="breaker_blocked", batch_id=None, required_jobs=0)
+
             batch = await self._create_batch(
                 work=work,
                 request_id=request_id,
@@ -163,6 +174,11 @@ class CompetitorPriceUpdateService:
                 offers=offers,
                 trigger_type=CollectionBatchTriggerType.SCHEDULED,
             )
+
+            if breaker.condition == SchedulerBreakerCondition.PROBE_ALLOWED:
+                to_running = await work.breaker.to_probe_running_from_probe_allowed(batch.id)
+                if not to_running:
+                    raise ProbeClaimError(batch.id)
 
             earliest_refresh_at = now.astimezone(UTC) + timedelta(
                 seconds=get_settings().scheduled_refresh_min_interval_seconds
@@ -305,6 +321,11 @@ class CompetitorPriceUpdateService:
                 batch.organization_id, batch.id
             )
 
+            if batch.trigger_type == CollectionBatchTriggerType.SCHEDULED:
+                timed_out_jobs = len(jobs)
+                if timed_out_jobs >= 3 and timed_out_jobs * 2 > batch.total_jobs:
+                    await work.breaker.to_open_from_closed()
+
             for job in jobs:
                 job.status = CollectionJobStatus.FAILED
                 job.error_code = "collection_timeout"
@@ -313,12 +334,17 @@ class CompetitorPriceUpdateService:
             batch.failed_jobs += len(jobs)
             batch.completed_jobs += len(jobs)
 
-            await self._finalize_batch(work, batch)
+            await self._finalize_batch(work, batch, had_timeouts=bool(jobs))
 
             await work.commit()
             return True
 
-    async def _finalize_batch(self, work: UnitOfWork, batch: CollectionBatch) -> None:
+    async def _finalize_batch(
+        self,
+        work: UnitOfWork,
+        batch: CollectionBatch,
+        had_timeouts: bool = False,
+    ) -> None:
         jobs = await work.collection_job.list_completed_by_batch_with_offers(
             organization_id=batch.organization_id, batch_id=batch.id
         )
@@ -382,6 +408,12 @@ class CompetitorPriceUpdateService:
 
         batch.completed_at = datetime.now(UTC)
 
+        if batch.trigger_type == CollectionBatchTriggerType.SCHEDULED:
+            if had_timeouts:
+                await work.breaker.to_open_from_probe_running(batch.id)
+            else:
+                await work.breaker.to_closed_from_probe_running(batch.id)
+
         if batch.changed_jobs > 0:
             new_competitor_version = await work.products.change_competitor_price_version(
                 organization_id=batch.organization_id,
@@ -416,3 +448,20 @@ class CompetitorPriceUpdateService:
                 expire_count += 1
 
         return expire_count
+
+    async def allow_probe_if_due(self, *, now: datetime) -> bool:
+        cooldown = timedelta(
+            seconds=get_settings().breaker_condition_change_interval_seconds
+        )
+        async with self._uow_factory() as work:
+            breaker = await work.breaker.get_for_update()
+            if (
+                breaker.condition != SchedulerBreakerCondition.OPEN
+                or now < breaker.updated_at + cooldown
+            ):
+                return False
+
+            if not await work.breaker.to_probe_allowed_from_open():
+                return False
+            await work.commit()
+            return True

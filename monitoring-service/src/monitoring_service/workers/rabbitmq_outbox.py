@@ -1,14 +1,17 @@
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from aio_pika.abc import AbstractExchange
 from aio_pika.exceptions import AMQPError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 
+from monitoring_service.config import get_settings
 from monitoring_service.db.errors import is_retryable_database_error
+from monitoring_service.db.models.collection_batches import CollectionBatchTriggerType
+from monitoring_service.db.models.collection_jobs import CollectionJobStatus
 from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.rabbitmq.outbox_payload import (
     OutboxSerializationError,
@@ -36,6 +39,11 @@ class RabbitMqOutoxPublisher:
     async def publish_batch(self) -> int:
         async with self._uow_factory() as work:
             events = await work.outbox.get_unpublished_batch(self._batch_size)
+            collection_jobs = await work.collection_job.list_by_ids_with_batches({
+                event.aggregate_id for event in events
+                if event.event_type == "collection.requested"
+                and event.aggregate_type == "collection_job"
+            })
             published_count = 0
             for event in events:
                 try:
@@ -52,6 +60,20 @@ class RabbitMqOutoxPublisher:
                         },
                     )
                     continue
+
+                if event.event_type == "collection.requested" and event.aggregate_type == "collection_job":
+                    job = collection_jobs.get(event.aggregate_id)
+                    if job is not None and job.batch.trigger_type == CollectionBatchTriggerType.SCHEDULED:
+                        now = datetime.now(UTC)
+                        deadline = job.batch.created_at + timedelta(
+                            seconds=get_settings().collection_batch_timeout_seconds
+                        )
+                        if job.status not in (
+                            CollectionJobStatus.PENDING, CollectionJobStatus.PROCESSING
+                        ) or now >= deadline:
+                            event.failed_at = now
+                            event.failure_code = "collection_expired"
+                            continue
 
                 exchange = self._exchanges_by_event_type.get(event.event_type)
                 if exchange is None:

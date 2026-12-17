@@ -1,32 +1,4 @@
-"""Топология сбора для Monitoring и пример для Collector.
-
-Елисей. Используй те же общие обменники с типом direct и durable=True.
-
-- collections.commands. Привяжи очередь collector.collection.requested по
-  ключам collection.requested и collection.requested.redelivery. Задай ей
-  x-dead-letter-exchange=collection.commands.dlx и
-  x-dead-letter-routing-key=collection.requested.dead.
-- collection.commands.retry. Привяжи очередь collector.collection.requested.retry
-  по ключу collection.requested.retry. Для задержки в 5 секунд задай
-  x-message-ttl=5000, x-dead-letter-exchange=collections.commands и
-  x-dead-letter-routing-key=collection.requested.redelivery.
-- collection.commands.dlx. Привяжи очередь collector.collection.requested.dlq
-  по ключу collection.requested.dead.
-
-Объяви очереди и bindings до запуска consumer. При временной ошибке публикуй
-копию с тем же message_id и увеличенным счётчиком попыток в retry exchange.
-Подтверди исходное сообщение после подтверждения публикации брокером.
-При окончательной ошибке или исчерпании попыток вызови reject(requeue=False).
-Результат сбора публикуй в collections.commands с ключом collection.completed.
-
-Согласуй переключение с Monitoring. Сейчас entrypoints/publisher.py временно
-объявляет очередь Collector без аргументов DLX. RabbitMQ требует одинаковых
-аргументов при повторном объявлении.
-
-Для проверки запусти обе топологии. После TTL сообщение Collector должно
-вернуться в collector.collection.requested, а после окончательного reject
-попасть в collector.collection.requested.dlq. Проверь и очереди Monitoring.
-"""
+"""Топология сбора. Подключение Collector описано в docs/integrations/setup/collector.md."""
 
 from aio_pika.abc import (
     AbstractChannel, 
