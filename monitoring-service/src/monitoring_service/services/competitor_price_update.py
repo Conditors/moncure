@@ -33,6 +33,7 @@ from monitoring_service.exceptions.domain_exceptions import (
 from monitoring_service.exceptions.system import ProbeClaimError
 from monitoring_service.refresh_schedule import calculate_next_refresh_at
 
+settings = get_settings()
 
 @dataclass(frozen=True)
 class StartManualUpdateResult:
@@ -61,7 +62,7 @@ class CompetitorPriceUpdateService:
         self._uow_factory = uow_factory
         if batch_timeout is None:
             batch_timeout = timedelta(
-                seconds=get_settings().collection_batch_timeout_seconds
+                seconds=settings.collection_batch_timeout_seconds
             )
         self._batch_timeout = batch_timeout
 
@@ -181,7 +182,7 @@ class CompetitorPriceUpdateService:
                     raise ProbeClaimError(batch.id)
 
             earliest_refresh_at = now.astimezone(UTC) + timedelta(
-                seconds=get_settings().scheduled_refresh_min_interval_seconds
+                seconds=settings.scheduled_refresh_min_interval_seconds
             )
             product.next_refresh_at = calculate_next_refresh_at(
                 organization_id, product_id, earliest_refresh_at - datetime.resolution
@@ -407,6 +408,27 @@ class CompetitorPriceUpdateService:
             batch.status = CollectionBatchStatus.FAILED
 
         batch.completed_at = datetime.now(UTC)
+
+        if (
+            batch.trigger_type == CollectionBatchTriggerType.MANUAL
+            and batch.status == CollectionBatchStatus.COMPLETED
+        ):
+            cutoff = batch.completed_at + timedelta(
+                seconds=settings.scheduled_refresh_min_interval_seconds
+            )
+
+            next_refresh_at = calculate_next_refresh_at(
+                batch.organization_id,
+                batch.product_id,
+                cutoff - datetime.resolution,
+            )
+
+            await work.products.advance_next_refresh_at_if_before(
+                organization_id=batch.organization_id,
+                product_id=batch.product_id,
+                cutoff=cutoff,
+                next_refresh_at=next_refresh_at,
+            )
 
         if batch.trigger_type == CollectionBatchTriggerType.SCHEDULED:
             if had_timeouts:

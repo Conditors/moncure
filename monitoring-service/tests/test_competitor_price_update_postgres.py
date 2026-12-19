@@ -330,6 +330,89 @@ async def test_scheduled_start_preserves_daily_slot_after_downtime(
         assert len(job_ids) == len(events) == 4
 
 
+@pytest.mark.parametrize(
+    ("minutes_before_slot", "status", "advance"),
+    [
+        (-5, CollectionBatchStatus.COMPLETED, True),
+        (10, CollectionBatchStatus.COMPLETED, True),
+        (60, CollectionBatchStatus.COMPLETED, False),
+        (120, CollectionBatchStatus.COMPLETED, False),
+        (-5, CollectionBatchStatus.PARTIAL, False),
+        (-5, CollectionBatchStatus.FAILED, False),
+    ],
+)
+async def test_manual_completion_advances_only_due_or_near_schedule(
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    minutes_before_slot: int,
+    status: CollectionBatchStatus,
+    advance: bool,
+) -> None:
+    monkeypatch.setattr(get_settings(), "scheduled_refresh_min_interval_seconds", 3600)
+    organization_id, product_id, _ = await seed_product(engine, active=2)
+    sessions = async_sessionmaker(engine)
+    service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+    slot = calculate_next_refresh_at(organization_id, product_id, datetime.now(UTC))
+    completion = slot - timedelta(minutes=minutes_before_slot)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return completion.astimezone(tz)
+
+    monkeypatch.setattr("monitoring_service.services.competitor_price_update.datetime", FixedClock)
+    async with sessions.begin() as writer:
+        product = await writer.get(Product, product_id)
+        assert product is not None
+        product.next_refresh_at = slot
+
+    started = await service.start_manual_update(organization_id, product_id, uuid4())
+    assert started.batch_id is not None
+    async with sessions() as reader:
+        job_ids = (await reader.scalars(
+            select(CollectionJob.id).where(CollectionJob.batch_id == started.batch_id)
+        )).all()
+    for index, job_id in enumerate(job_ids):
+        if status == CollectionBatchStatus.FAILED or (status == CollectionBatchStatus.PARTIAL and index == 0):
+            result = failure(job_id)
+        else:
+            result = success(job_id)
+        assert await service.apply_collection_result(result.model_copy(update={"job_kind": "COLLECTION_JOB"}))
+
+    async with sessions() as reader:
+        batch = await reader.get(CollectionBatch, started.batch_id)
+        assert batch is not None and batch.status == status
+        assert batch.completed_at == completion
+        product = await reader.get(Product, product_id)
+        assert product is not None
+        assert product.next_refresh_at == (slot + timedelta(days=1) if advance else slot)
+
+
+async def test_unfinished_scheduled_job_count_releases_slots_per_result(engine: AsyncEngine) -> None:
+    sessions = async_sessionmaker(engine)
+    service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+
+    async def count_unfinished() -> int:
+        async with UnitOfWork(sessions) as work:
+            return await work.collection_batches.count_unfinished_scheduled_jobs()
+
+    baseline = await count_unfinished()
+    scheduled_id = await start_due_product(engine, service, datetime.now(UTC), jobs=3)
+    organization_id, product_id, _ = await seed_product(engine, active=2)
+    manual = await service.start_manual_update(organization_id, product_id, uuid4())
+    assert manual.batch_id is not None
+    assert await count_unfinished() == baseline + 3
+
+    async with sessions() as reader:
+        job_ids = (await reader.scalars(
+            select(CollectionJob.id).where(CollectionJob.batch_id == scheduled_id)
+        )).all()
+    for index, job_id in enumerate(job_ids):
+        result = failure(job_id) if index == 1 else success(job_id)
+        assert await service.apply_collection_result(result.model_copy(update={"job_kind": "COLLECTION_JOB"}))
+        assert await count_unfinished() == baseline + 2 - index
+
+
 async def test_no_active_offers_skips_batch_creation(engine: AsyncEngine) -> None:
     organization_id, product_id, _ = await seed_product(engine, active=0, inactive=1)
     sessions = async_sessionmaker(engine)

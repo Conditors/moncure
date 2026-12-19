@@ -30,6 +30,20 @@ class ProductRepository:
         product = await self._session.execute(statement)
         return product.scalar_one_or_none()
 
+    async def get_by_id_for_update(self, product_id: UUID, organization_id: UUID) -> Product | None:
+        statement = (
+            select(Product)
+            .where(
+                Product.id == product_id,
+                Product.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+
+        product = await self._session.execute(statement)
+        return product.scalar_one_or_none()
+
+
 
     async def get_by_normalized_url(
         self,
@@ -91,3 +105,22 @@ class ProductRepository:
             for organization_id, product_id in products.all()
         ]
 
+
+    async def advance_next_refresh_at_if_before(
+        self,
+        organization_id: UUID,
+        product_id: UUID,
+        cutoff: datetime,
+        next_refresh_at: datetime,
+    ) -> None:
+        statement = (
+            update(Product)
+            .where(
+                Product.organization_id == organization_id,
+                Product.id == product_id, 
+                Product.next_refresh_at < cutoff,
+            )
+            .values(next_refresh_at=next_refresh_at)
+        )
+
+        await self._session.execute(statement)

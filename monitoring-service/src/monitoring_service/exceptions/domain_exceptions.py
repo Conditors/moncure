@@ -24,6 +24,14 @@ class CompetitorUrlAlreadyExists(Exception):
         self.competitor_offer_id = competitor_offer_id
         super().__init__("A competitor offer with this URL already exists.")
 
+class MaxCompetitorOffersError(Exception):
+    def __init__(self, max_competitors: int, product_id):
+        self.max_competitors = max_competitors
+        self.product_id = product_id
+        super().__init__(
+            f"product with id={product_id} have max count of competitior offers max competitor offers = {max_competitors}"
+        )
+
 
 class ImportJobNotFoundError(Exception):
     def __init__(
