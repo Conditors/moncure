@@ -28,6 +28,7 @@ from monitoring_service.exceptions.domain_exceptions import (
     MaxCompetitorOffersError,
     ProductNotFoundError,
 )
+from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.competitor_import import (
     CompetitorImportService,
     ConfirmCompetitorCommand,
@@ -167,6 +168,33 @@ async def ready_import(
     collector_results = ImportJobService(lambda: UnitOfWork(sessions))
     assert await collector_results.apply_collection_result(event)
     return result.job_id, event.completed_at
+
+
+async def test_confirm_initializes_missing_schedule_and_preserves_existing_slot(
+    engine: AsyncEngine, targets: tuple[UUID, UUID, UUID]
+) -> None:
+    organization_id, product_id, _ = targets
+    sessions = async_sessionmaker(engine)
+    service = CompetitorImportService(lambda: UnitOfWork(sessions))
+    first_job, _ = await ready_import(sessions, organization_id, product_id, URL)
+    before = datetime.now(UTC)
+    await service.confirm(organization_id, first_job, COMMAND)
+    after = datetime.now(UTC)
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None
+        slot = product.next_refresh_at
+        assert slot is not None
+        assert slot in {
+            calculate_next_refresh_at(organization_id, product_id, before),
+            calculate_next_refresh_at(organization_id, product_id, after),
+        }
+
+    second_job, _ = await ready_import(sessions, organization_id, product_id, f"{URL}/second")
+    await service.confirm(organization_id, second_job, COMMAND)
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None and product.next_refresh_at == slot
 
 
 async def test_concurrent_confirm_respects_competitor_limit(

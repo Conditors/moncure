@@ -5,6 +5,7 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from monitoring_service.db.models.collection_batches import CollectionBatch, CollectionBatchStatus
 from monitoring_service.db.models.products import Product
 
 
@@ -93,9 +94,23 @@ class ProductRepository:
         await self._session.execute(statement)
 
     async def list_products_for_refresh(self, now: datetime, limit: int) -> list[tuple[UUID, UUID]]:
+        active_batches = (
+            select(CollectionBatch.id)
+            .where(
+                CollectionBatch.product_id == Product.id,
+                CollectionBatch.organization_id == Product.organization_id,
+                CollectionBatch.status.in_((
+                    CollectionBatchStatus.PENDING,
+                    CollectionBatchStatus.PROCESSING,
+                )),
+            )
+        )
         statement = (
             select(Product.organization_id, Product.id)
-            .where(Product.next_refresh_at <= now)
+            .where(
+                Product.next_refresh_at <= now,
+                ~active_batches.exists()
+            )
             .order_by(Product.next_refresh_at, Product.id)
             .limit(limit)
         )

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     max_scheduler_limit: int = Field(default=60, gt=0)
     max_competitor_limit: int = Field(default=50, gt=0)
     max_unfinished_collection_job_limit: int = Field(default=100, gt=0)
+    scheduler_product_fetch_limit: int = Field(default=100, gt=0)
 
     @property
     def postgres_url(self) -> URL:

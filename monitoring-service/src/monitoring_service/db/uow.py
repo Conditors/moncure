@@ -5,7 +5,6 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
 )
-
 from monitoring_service.db.repositories.advisory_lock import PostgresAdvisoryLock
 from monitoring_service.db.repositories.collection_batches import CollectionBatchRepository
 from monitoring_service.db.repositories.collection_job import CollectionJobRepository
@@ -59,3 +58,4 @@ class UnitOfWork:
 
     async def flush(self) -> None:
         await self._session.flush()
+
