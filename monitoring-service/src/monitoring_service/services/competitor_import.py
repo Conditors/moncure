@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
+from monitoring_service.config import get_settings
 from monitoring_service.contracts.collection import CollectionRequestedPayloadV1, ImportDraftV1
 from monitoring_service.contracts.competitor_prices import CompetitorPricesUpdatedPayloadV1
 from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus, CompetitorOffer
@@ -16,11 +17,15 @@ from monitoring_service.exceptions.domain_exceptions import (
     ImportJobImpossibleUpdateError,
     ImportJobNotFoundError,
     ImportTypeSupportedError,
+    MaxCompetitorOffersError,
     ProductNotFoundError,
 )
+from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.import_dto import ImportJobResult
 from monitoring_service.services.import_validation import validate_import_confirmation
 from monitoring_service.url_normalization import normalize_product_url
+
+settings = get_settings()
 
 @dataclass(frozen=True)
 class ConfirmCompetitorCommand:
@@ -68,12 +73,26 @@ class CompetitorImportService:
             if competitor is not None:
                 raise CompetitorUrlAlreadyExists(competitor.id)
 
+            competitors = await work.competitors.list_active_by_product(
+                organization_id=organization_id,
+                product_id=target_product_id,
+            )
+
+            competitors_limit = settings.max_competitor_limit
+
+            if len(competitors) >= competitors_limit:
+                raise MaxCompetitorOffersError(
+                    max_competitors=competitors_limit, product_id=target_product_id
+                )
+
             candidate = ImportJob(
                 organization_id=organization_id,
                 target_product_id=target_product_id,
                 url=url,
                 normalized_url=normalized_url,
             )
+
+
 
             created_job = await work.import_jobs.create_competitor_if_absent(candidate)
 
@@ -175,6 +194,24 @@ class CompetitorImportService:
             if result_observed_at is None:
                 raise RuntimeError(f"Competitor import {job_id} has no result_observed_at")
 
+            product = await work.products.get_by_id_for_update(
+                product_id=target_product_id,
+                organization_id=organization_id
+            )
+
+            if product is None:
+                raise ProductNotFoundError(target_product_id)
+
+            competitors = await work.competitors.list_active_by_product(
+                organization_id=organization_id,
+                product_id=product.id
+            )
+
+            competitors_limit = settings.max_competitor_limit
+
+            if len(competitors) >= competitors_limit:
+                raise MaxCompetitorOffersError(competitors_limit, product.id)
+
             offer = CompetitorOffer(
                 organization_id=job_for_update.organization_id,
                 product_id=target_product_id,
@@ -192,6 +229,9 @@ class CompetitorImportService:
             work.competitors.add(offer)
 
             await work.flush()
+
+            next_refresh_at = calculate_next_refresh_at(organization_id, target_product_id, datetime.now(UTC))
+            await work.products.set_next_refresh_at_if_unset(organization_id, target_product_id, next_refresh_at)
 
             competitor_offer_id = offer.id
             job_for_update.created_competitor_offer_id = competitor_offer_id

@@ -67,6 +67,14 @@ services:
       
       rabbitmq:
         condition: service_healthy
+  
+  monitoring-scheduler:
+    <<: *monitoring-service
+    command: ["python", "-m", "monitoring_service.entrypoints.scheduler"]
+    depends_on:
+      monitoring-migrate:
+        condition: service_completed_successfully
+    
 
 volumes:
   monitoring_postgres_data:

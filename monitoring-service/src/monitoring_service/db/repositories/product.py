@@ -1,9 +1,11 @@
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from monitoring_service.db.models.collection_batches import CollectionBatch, CollectionBatchStatus
 from monitoring_service.db.models.products import Product
 
 
@@ -28,6 +30,20 @@ class ProductRepository:
         )
         product = await self._session.execute(statement)
         return product.scalar_one_or_none()
+
+    async def get_by_id_for_update(self, product_id: UUID, organization_id: UUID) -> Product | None:
+        statement = (
+            select(Product)
+            .where(
+                Product.id == product_id,
+                Product.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+
+        product = await self._session.execute(statement)
+        return product.scalar_one_or_none()
+
 
 
     async def get_by_normalized_url(
@@ -58,3 +74,68 @@ class ProductRepository:
         result = await self._session.execute(statement)
         new_version = result.scalar_one()
         return new_version
+
+    async def set_next_refresh_at_if_unset(
+        self,
+        organization_id: UUID,
+        product_id: UUID,
+        next_refresh_at: datetime,
+    ) -> None:
+        statement = (
+            update(Product)
+            .where(
+                (Product.organization_id == organization_id),
+                (Product.id == product_id),
+                (Product.next_refresh_at.is_(None))
+            )
+            .values(next_refresh_at=next_refresh_at)
+        )
+
+        await self._session.execute(statement)
+
+    async def list_products_for_refresh(self, now: datetime, limit: int) -> list[tuple[UUID, UUID]]:
+        active_batches = (
+            select(CollectionBatch.id)
+            .where(
+                CollectionBatch.product_id == Product.id,
+                CollectionBatch.organization_id == Product.organization_id,
+                CollectionBatch.status.in_((
+                    CollectionBatchStatus.PENDING,
+                    CollectionBatchStatus.PROCESSING,
+                )),
+            )
+        )
+        statement = (
+            select(Product.organization_id, Product.id)
+            .where(
+                Product.next_refresh_at <= now,
+                ~active_batches.exists()
+            )
+            .order_by(Product.next_refresh_at, Product.id)
+            .limit(limit)
+        )
+        products = await self._session.execute(statement)
+        return [
+            (organization_id, product_id)
+            for organization_id, product_id in products.all()
+        ]
+
+
+    async def advance_next_refresh_at_if_before(
+        self,
+        organization_id: UUID,
+        product_id: UUID,
+        cutoff: datetime,
+        next_refresh_at: datetime,
+    ) -> None:
+        statement = (
+            update(Product)
+            .where(
+                Product.organization_id == organization_id,
+                Product.id == product_id, 
+                Product.next_refresh_at < cutoff,
+            )
+            .values(next_refresh_at=next_refresh_at)
+        )
+
+        await self._session.execute(statement)

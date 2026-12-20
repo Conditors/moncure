@@ -5,7 +5,6 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
 )
-
 from monitoring_service.db.repositories.advisory_lock import PostgresAdvisoryLock
 from monitoring_service.db.repositories.collection_batches import CollectionBatchRepository
 from monitoring_service.db.repositories.collection_job import CollectionJobRepository
@@ -15,6 +14,7 @@ from monitoring_service.db.repositories.price_observations import PriceObservati
 from monitoring_service.db.repositories.product import ProductRepository
 from monitoring_service.db.repositories.rabbitmq_inbox import InboxRepository
 from monitoring_service.db.repositories.rabbitmq_outbox import RabbitMQOutboxRepository
+from monitoring_service.db.repositories.scheduler_breaker import SchedulerBreakerRepository
 
 
 class UnitOfWork:
@@ -31,6 +31,7 @@ class UnitOfWork:
         self.competitors = CompetitorOfferRepository(self._session)
         self.collection_batches = CollectionBatchRepository(self._session)
         self.collection_job = CollectionJobRepository(self._session)
+        self.breaker = SchedulerBreakerRepository(self._session)
         self.inbox = InboxRepository(self._session)
         self.outbox = RabbitMQOutboxRepository(self._session)
 
@@ -57,3 +58,4 @@ class UnitOfWork:
 
     async def flush(self) -> None:
         await self._session.flush()
+

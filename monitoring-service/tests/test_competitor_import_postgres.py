@@ -8,6 +8,7 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from monitoring_service.config import get_settings
 from monitoring_service.db.models import (
     ImportJob,
     ImportJobStatus,
@@ -24,8 +25,10 @@ from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.exceptions.domain_exceptions import (
     CompetitorUrlAlreadyExists,
     ImportJobNotFoundError,
+    MaxCompetitorOffersError,
     ProductNotFoundError,
 )
+from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.competitor_import import (
     CompetitorImportService,
     ConfirmCompetitorCommand,
@@ -165,6 +168,94 @@ async def ready_import(
     collector_results = ImportJobService(lambda: UnitOfWork(sessions))
     assert await collector_results.apply_collection_result(event)
     return result.job_id, event.completed_at
+
+
+async def test_confirm_initializes_missing_schedule_and_preserves_existing_slot(
+    engine: AsyncEngine, targets: tuple[UUID, UUID, UUID]
+) -> None:
+    organization_id, product_id, _ = targets
+    sessions = async_sessionmaker(engine)
+    service = CompetitorImportService(lambda: UnitOfWork(sessions))
+    first_job, _ = await ready_import(sessions, organization_id, product_id, URL)
+    before = datetime.now(UTC)
+    await service.confirm(organization_id, first_job, COMMAND)
+    after = datetime.now(UTC)
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None
+        slot = product.next_refresh_at
+        assert slot is not None
+        assert slot in {
+            calculate_next_refresh_at(organization_id, product_id, before),
+            calculate_next_refresh_at(organization_id, product_id, after),
+        }
+
+    second_job, _ = await ready_import(sessions, organization_id, product_id, f"{URL}/second")
+    await service.confirm(organization_id, second_job, COMMAND)
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None and product.next_refresh_at == slot
+
+
+async def test_concurrent_confirm_respects_competitor_limit(
+    engine: AsyncEngine, targets: tuple[UUID, UUID, UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "max_competitor_limit", 2)
+    organization_id, product_id, other_product_id = targets
+    sessions = async_sessionmaker(engine)
+    service = CompetitorImportService(lambda: UnitOfWork(sessions))
+    existing_job, _ = await ready_import(sessions, organization_id, product_id, URL)
+    existing_offer = await service.confirm(organization_id, existing_job, COMMAND)
+    first_job, _ = await ready_import(sessions, organization_id, product_id, f"{URL}/first")
+    second_job, _ = await ready_import(sessions, organization_id, product_id, f"{URL}/second")
+
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(
+            service.confirm(organization_id, first_job, COMMAND),
+            service.confirm(organization_id, second_job, COMMAND),
+            return_exceptions=True,
+        ),
+        timeout=10,
+    )
+    assert sum(isinstance(outcome, UUID) for outcome in outcomes) == 1
+    assert sum(isinstance(outcome, MaxCompetitorOffersError) for outcome in outcomes) == 1
+    winner, loser = (first_job, second_job) if isinstance(outcomes[0], UUID) else (second_job, first_job)
+    assert await service.confirm(organization_id, winner, COMMAND) in outcomes
+    assert await service.confirm(organization_id, existing_job, COMMAND) == existing_offer
+    with pytest.raises(MaxCompetitorOffersError):
+        await service.start_competitor_import(organization_id, product_id, f"{URL}/extra")
+    other_job, _ = await ready_import(sessions, organization_id, other_product_id, URL)
+    assert await service.confirm(organization_id, other_job, COMMAND)
+
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product is not None and product.competitor_prices_version == 2
+        offers = (await reader.scalars(
+            select(CompetitorOffer).where(CompetitorOffer.product_id == product_id)
+        )).all()
+        assert len(offers) == 2
+        rejected = await reader.get(ImportJob, loser)
+        assert rejected is not None and rejected.status == ImportJobStatus.READY_FOR_REVIEW
+        assert rejected.created_competitor_offer_id is None
+        observations = (await reader.scalars(select(PriceObservation).where(
+            PriceObservation.competitor_offer_id.in_([offer.id for offer in offers])
+        ))).all()
+        assert len(observations) == 2
+        events = (await reader.scalars(select(RabbitMqOutbox).where(
+            RabbitMqOutbox.aggregate_id == product_id,
+            RabbitMqOutbox.event_type == "product.competitor_prices_updated",
+        ))).all()
+        assert len(events) == 2
+
+
+async def test_product_lock_is_scoped_to_organization(
+    engine: AsyncEngine, targets: tuple[UUID, UUID, UUID]
+) -> None:
+    owner, product_id, _ = targets
+    sessions = async_sessionmaker(engine)
+    async with UnitOfWork(sessions) as work:
+        assert await work.products.get_by_id_for_update(product_id, uuid4()) is None
+        assert await work.products.get_by_id_for_update(product_id, owner) is not None
 
 
 async def test_completed_import_details_return_the_created_entity(

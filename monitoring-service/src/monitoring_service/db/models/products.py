@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 from typing import TYPE_CHECKING
@@ -5,6 +6,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    DateTime,
     Index,
     Numeric,
     String,
@@ -48,6 +50,7 @@ class Product(
         server_default=text("0"),
         nullable=False,
     )
+    next_refresh_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     competitor_offers: Mapped[list["CompetitorOffer"]] = relationship(
         "CompetitorOffer",
@@ -105,4 +108,10 @@ class Product(
             unique=True,
             postgresql_where=text("normalized_url IS NOT NULL"),
         ),
+        Index(
+            "ix_products_next_refresh_id",
+            "next_refresh_at",
+            "id",
+            postgresql_where=text("next_refresh_at IS NOT NULL")
+        )
     )

@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from monitoring_service.db.models.collection_jobs import CollectionJob, CollectionJobStatus
@@ -21,6 +21,17 @@ class CollectionJobRepository:
         )
         job = await self._session.execute(statement)
         return job.scalar_one_or_none()
+
+    async def list_by_ids_with_batches(self, job_ids: set[UUID]) -> dict[UUID, CollectionJob]:
+        if not job_ids:
+            return {}
+        statement = (
+            select(CollectionJob)
+            .options(joinedload(CollectionJob.batch))
+            .where(CollectionJob.id.in_(job_ids))
+        )
+        jobs = await self._session.scalars(statement)
+        return {job.id: job for job in jobs}
 
     async def get_batch_id_by_job_id(self, job_id: UUID) -> UUID | None:
         statement = (

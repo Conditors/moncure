@@ -1,22 +1,4 @@
-""" 
-Руслан перенести к себе создание обменника prices_exchange
-создание очереди prices_update_queue 
-и bind очереди с обменником bind_prices_update_queue
-в inbox-воркера примерный путь
-src/pricing_service/entrypoints/consumer.py
-имена обменника очереди и routing_key в src/monitoring_service/rabbitq/topology/competitor_prices_update.py
-
-Елисей. При запуске consumer в Collector объяви обменник collections.commands
-и очередь collector.collection.requested, затем настрой её bindings.
-За основу возьми declare_collections_exchange, declare_collection_requested_queue
-и bind_collection_requested из rabbitmq/topology/collections.py.
-В начале того файла указаны ключи ретрая, возврата и DLQ для Collector.
-
-Когда Collector возьмёт на себя объявление очереди, уберём отсюда вызовы
-declare_collection_requested_queue и bind_collection_requested. Monitoring
-продолжит объявлять collections.commands для публикации collection.requested.
-примерный путь inbox-воркера src/collector_service/entrypoints/consumer.py
-"""
+"""Запуск публикации Outbox Monitoring."""
 import asyncio
 import logging
 
@@ -62,6 +44,8 @@ async def main() -> None:
             COMPETITOR_PRICES_UPDATED_ROUTING_KEY: prices_exchange,
         }
 
+        # Временные объявления очередей. См. docs/integrations/setup/collector.md
+        # и docs/integrations/setup/pricing.md.
         collection_requested_queue = await declare_collection_requested_queue(channel)
         await bind_collection_requested(collection_exchange, collection_requested_queue)
 

@@ -1,10 +1,4 @@
-"""
-Руслан
-перенести к себе весь код этого файла
-код обьявляет обменник, очередь и биндит очередь с обменником
-их dlx dlq (для мертвых сообщений)
-и ретрай обменник и очереди 
-"""
+"""Топология события для Pricing. См. docs/integrations/setup/pricing.md."""
 
 from aio_pika.abc import (
     AbstractChannel, 
@@ -26,5 +20,3 @@ async def declare_prices_update_queue(channel: AbstractChannel) -> AbstractQueue
 
 async def bind_prices_update_queue(exchange: AbstractExchange, queue: AbstractQueue) -> None:
     await queue.bind(exchange, routing_key=COMPETITOR_PRICES_UPDATED_ROUTING_KEY)
-
-#TODO добавить dlx dlq ретрай обменник ретрай очередь

@@ -12,6 +12,7 @@ from monitoring_service.db.models.collection_jobs import (
     CollectionJobStatus,
 )
 from monitoring_service.db.models.price_observations import PriceObservation
+from monitoring_service.db.models.schedule_breaker import ScheduleBreaker, SchedulerBreakerCondition
 from monitoring_service.db.models.rabbitmq_inbox import RabbitMqInbox
 from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
 
@@ -30,6 +31,8 @@ __all__ = (
     "CollectionJob",
     "CollectionJobStatus",
     "PriceObservation",
+    "ScheduleBreaker",
+    "SchedulerBreakerCondition",
     "RabbitMqOutbox",
     "RabbitMqInbox"
 )

@@ -2,10 +2,14 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from monitoring_service.db.models.collection_batches import CollectionBatch, CollectionBatchStatus
+from monitoring_service.db.models.collection_batches import (
+    CollectionBatch, 
+    CollectionBatchStatus, 
+    CollectionBatchTriggerType,
+)
 
 class CollectionBatchRepository:
     def __init__(self, session: AsyncSession):
@@ -55,4 +59,20 @@ class CollectionBatchRepository:
         )
         ids = await self._session.execute(statement)
         return list(ids.scalars().all())
-    
+
+    async def count_unfinished_scheduled_jobs(self) -> int:
+        statement = (
+            select(func.coalesce(
+                func.sum(CollectionBatch.total_jobs - CollectionBatch.completed_jobs), 0
+                )
+            )
+            .where(
+                (CollectionBatch.trigger_type == CollectionBatchTriggerType.SCHEDULED),
+                (CollectionBatch.status.in_(
+                    (CollectionBatchStatus.PENDING, CollectionBatchStatus.PROCESSING)
+                    )
+                ),
+            )
+        )
+        jobs = await self._session.execute(statement)
+        return jobs.scalar_one()

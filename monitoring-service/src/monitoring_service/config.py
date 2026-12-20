@@ -34,8 +34,17 @@ class Settings(BaseSettings):
     outbox_batch_size: int = Field(default=10, gt=0)
     outbox_poll_interval_seconds: float = Field(default=1.0, gt=0)
     max_retry_attempts: int = Field(default=3, gt=0)
+
     import_collection_timeout_seconds: int = Field(default=900, gt=0)
     collection_batch_timeout_seconds: int = Field(default=900, gt=0)
+
+    scheduled_refresh_min_interval_seconds: int = Field(default=3600, gt=0)
+    breaker_condition_change_interval_seconds: int = Field(default=900, gt=0)
+
+    max_scheduler_limit: int = Field(default=60, gt=0)
+    max_competitor_limit: int = Field(default=50, gt=0)
+    max_unfinished_collection_job_limit: int = Field(default=100, gt=0)
+    scheduler_product_fetch_limit: int = Field(default=100, gt=0)
 
     @property
     def postgres_url(self) -> URL:
