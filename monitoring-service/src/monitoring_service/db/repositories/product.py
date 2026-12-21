@@ -2,10 +2,14 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from monitoring_service.db.models.collection_batches import CollectionBatch, CollectionBatchStatus
+from monitoring_service.db.models.collection_batches import (
+    CollectionBatch,
+    CollectionBatchStatus,
+)
+from monitoring_service.db.models.competitor_offer import CompetitorOffer
 from monitoring_service.db.models.products import Product
 
 
@@ -93,7 +97,9 @@ class ProductRepository:
 
         await self._session.execute(statement)
 
-    async def list_products_for_refresh(self, now: datetime, limit: int) -> list[tuple[UUID, UUID]]:
+    async def list_products_for_refresh(
+        self, now: datetime, limit: int, *, max_batch_jobs: int
+    ) -> list[tuple[UUID, UUID]]:
         active_batches = (
             select(CollectionBatch.id)
             .where(
@@ -105,11 +111,22 @@ class ProductRepository:
                 )),
             )
         )
+        active_offer_count = (
+            select(func.count(CompetitorOffer.id))
+            .where(
+                CompetitorOffer.organization_id == Product.organization_id,
+                CompetitorOffer.product_id == Product.id,
+                CompetitorOffer.is_active.is_(True),
+            )
+            .correlate(Product)
+            .scalar_subquery()
+        )
         statement = (
             select(Product.organization_id, Product.id)
             .where(
                 Product.next_refresh_at <= now,
-                ~active_batches.exists()
+                ~active_batches.exists(),
+                active_offer_count <= max_batch_jobs,
             )
             .order_by(Product.next_refresh_at, Product.id)
             .limit(limit)

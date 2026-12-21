@@ -1,6 +1,7 @@
 from functools import lru_cache
+from typing import Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -45,6 +46,15 @@ class Settings(BaseSettings):
     max_competitor_limit: int = Field(default=50, gt=0)
     max_unfinished_collection_job_limit: int = Field(default=100, gt=0)
     scheduler_product_fetch_limit: int = Field(default=100, gt=0)
+    scheduler_interval_seconds: int = Field(default=10, gt=0)
+
+    @model_validator(mode="after")
+    def validate_scheduler_capacity(self) -> Self:
+        if self.max_competitor_limit > min(
+            self.max_scheduler_limit, self.max_unfinished_collection_job_limit
+        ):
+            raise ValueError("Scheduler budgets must fit the maximum competitor count")
+        return self
 
     @property
     def postgres_url(self) -> URL:

@@ -1,20 +1,23 @@
-
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from monitoring_service.config import get_settings
 from monitoring_service.db.uow import UnitOfWork
-from monitoring_service.services.competitor_price_update import CompetitorPriceUpdateService
+from monitoring_service.services.competitor_price_update import (
+    CompetitorPriceUpdateService,
+)
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 class ScheduledRefreshService:
     def __init__(
         self,
         uow_factory: Callable[[], UnitOfWork],
-        service: CompetitorPriceUpdateService
+        service: CompetitorPriceUpdateService,
     ):
         self._uow_factory = uow_factory
         self._service = service
@@ -38,6 +41,7 @@ class ScheduledRefreshService:
             refresh_products = await work.products.list_products_for_refresh(
                 now=now,
                 limit=settings.scheduler_product_fetch_limit,
+                max_batch_jobs=min(scheduler_limit, unfinished_limit),
             )
 
         deferred_index = None
@@ -73,6 +77,11 @@ class ScheduledRefreshService:
                     result.required_jobs > settings.max_scheduler_limit
                     or result.required_jobs > unfinished_limit
                 ):
+                    logger.warning(
+                        "Product %s requires %s jobs and exceeds scheduler capacity",
+                        product_id,
+                        result.required_jobs,
+                    )
                     continue
 
                 if result.required_jobs > available_unfinished_jobs:

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from monitoring_service.config import get_settings
+from monitoring_service.db.uow import UnitOfWork
 
 settings = get_settings()
 
@@ -23,6 +24,10 @@ async_engine = create_async_engine(
 async_session_factory = async_sessionmaker[AsyncSession](
     bind=async_engine, expire_on_commit=False
 )
+
+
+def create_uow() -> UnitOfWork:
+    return UnitOfWork(async_session_factory)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

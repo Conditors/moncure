@@ -10,7 +10,9 @@ from monitoring_service.contracts.collection import (
     CollectionCompletedV1,
     CollectionRequestedPayloadV1,
 )
-from monitoring_service.contracts.competitor_prices import CompetitorPricesUpdatedPayloadV1
+from monitoring_service.contracts.competitor_prices import (
+    CompetitorPricesUpdatedPayloadV1,
+)
 from monitoring_service.db.models.collection_batches import (
     CollectionBatch,
     CollectionBatchStatus,
@@ -20,7 +22,10 @@ from monitoring_service.db.models.collection_jobs import (
     CollectionJob,
     CollectionJobStatus,
 )
-from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus, CompetitorOffer
+from monitoring_service.db.models.competitor_offer import (
+    CompetitorAvailabilityStatus,
+    CompetitorOffer,
+)
 from monitoring_service.db.models.price_observations import PriceObservation
 from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
 from monitoring_service.db.models.schedule_breaker import SchedulerBreakerCondition
@@ -129,7 +134,7 @@ class CompetitorPriceUpdateService:
                 organization_id=organization_id, product_id=product_id
             )
             
-            product = await work.products.get_by_id(
+            product = await work.products.get_by_id_for_update(
                 organization_id=organization_id, product_id=product_id,
             )
 

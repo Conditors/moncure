@@ -3,29 +3,25 @@ import asyncio
 import logging
 
 from monitoring_service.config import get_settings
-from monitoring_service.db.uow import UnitOfWork
+from monitoring_service.db.session import async_engine, create_uow
 from monitoring_service.rabbitmq.connection import connect_rabbitmq, declare_channel
 from monitoring_service.rabbitmq.topology.collections import (
-    declare_collections_exchange,
-    declare_collection_requested_queue,
-    bind_collection_requested,
     COLLECTION_REQUESTED_ROUTING_KEY,
+    bind_collection_requested,
+    declare_collection_requested_queue,
+    declare_collections_exchange,
 )
 from monitoring_service.rabbitmq.topology.competitor_prices_updated import (
-    declare_prices_update_exchange, 
-    declare_prices_update_queue,
-    bind_prices_update_queue,
     COMPETITOR_PRICES_UPDATED_ROUTING_KEY,
+    bind_prices_update_queue,
+    declare_prices_update_exchange,
+    declare_prices_update_queue,
 )
 from monitoring_service.workers.rabbitmq_outbox import RabbitMqOutboxWorker
-from monitoring_service.db.session import async_session_factory, async_engine
 
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
-
-def create_uow() -> UnitOfWork:
-    return UnitOfWork(async_session_factory)
 
 async def main() -> None:
     connection = await connect_rabbitmq()

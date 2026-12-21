@@ -5,10 +5,22 @@ from decimal import Decimal
 from uuid import UUID
 
 from monitoring_service.config import get_settings
-from monitoring_service.contracts.collection import CollectionRequestedPayloadV1, ImportDraftV1
-from monitoring_service.contracts.competitor_prices import CompetitorPricesUpdatedPayloadV1
-from monitoring_service.db.models.competitor_offer import CompetitorAvailabilityStatus, CompetitorOffer
-from monitoring_service.db.models.import_job import ImportJob, ImportJobStatus, ImportJobType
+from monitoring_service.contracts.collection import (
+    CollectionRequestedPayloadV1,
+    ImportDraftV1,
+)
+from monitoring_service.contracts.competitor_prices import (
+    CompetitorPricesUpdatedPayloadV1,
+)
+from monitoring_service.db.models.competitor_offer import (
+    CompetitorAvailabilityStatus,
+    CompetitorOffer,
+)
+from monitoring_service.db.models.import_job import (
+    ImportJob,
+    ImportJobStatus,
+    ImportJobType,
+)
 from monitoring_service.db.models.price_observations import PriceObservation
 from monitoring_service.db.models.rabbitmq_outbox import RabbitMqOutbox
 from monitoring_service.db.uow import UnitOfWork
@@ -72,6 +84,14 @@ class CompetitorImportService:
 
             if competitor is not None:
                 raise CompetitorUrlAlreadyExists(competitor.id)
+
+            active_job = await work.import_jobs.get_active_competitor_by_url(
+                organization_id=organization_id,
+                target_product_id=target_product_id,
+                normalized_url=normalized_url,
+            )
+            if active_job is not None:
+                return ImportJobResult(job_id=active_job.id, status=active_job.status)
 
             competitors = await work.competitors.list_active_by_product(
                 organization_id=organization_id,

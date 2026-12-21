@@ -21,6 +21,9 @@ from monitoring_service.db.models.competitor_offer import (
     CompetitorAvailabilityStatus,
     CompetitorOffer,
 )
+from monitoring_service.db.repositories.competitor_offer import (
+    CompetitorOfferRepository,
+)
 from monitoring_service.db.uow import UnitOfWork
 from monitoring_service.exceptions.domain_exceptions import (
     CompetitorUrlAlreadyExists,
@@ -32,6 +35,9 @@ from monitoring_service.refresh_schedule import calculate_next_refresh_at
 from monitoring_service.services.competitor_import import (
     CompetitorImportService,
     ConfirmCompetitorCommand,
+)
+from monitoring_service.services.competitor_price_update import (
+    CompetitorPriceUpdateService,
 )
 from monitoring_service.services.import_job import ImportJobService
 from monitoring_service.services.product_import import (
@@ -197,6 +203,50 @@ async def test_confirm_initializes_missing_schedule_and_preserves_existing_slot(
         assert product is not None and product.next_refresh_at == slot
 
 
+async def test_first_competitor_confirmation_preserves_schedule_during_refresh(
+    engine, targets, monkeypatch
+):
+    organization_id, product_id, _ = targets
+    sessions = async_sessionmaker(engine)
+    import_service = CompetitorImportService(lambda: UnitOfWork(sessions))
+    update_service = CompetitorPriceUpdateService(lambda: UnitOfWork(sessions))
+    job_id, _ = await ready_import(sessions, organization_id, product_id, URL)
+    now = datetime.now(UTC)
+    async with sessions.begin() as writer:
+        product = await writer.get(Product, product_id)
+        product.next_refresh_at = now - timedelta(minutes=5)
+
+    empty_offers_read = asyncio.Event()
+    continue_refresh = asyncio.Event()
+    original = CompetitorOfferRepository.list_active_by_product
+
+    async def pause_refresh(repository, *args, **kwargs):
+        offers = await original(repository, *args, **kwargs)
+        if asyncio.current_task() is refresh_task:
+            assert not offers
+            empty_offers_read.set()
+            await continue_refresh.wait()
+        return offers
+
+    monkeypatch.setattr(CompetitorOfferRepository, "list_active_by_product", pause_refresh)
+    refresh_task = asyncio.create_task(update_service.start_scheduled_update(
+        organization_id, product_id, uuid4(), now, 1
+    ))
+    try:
+        await asyncio.wait_for(empty_offers_read.wait(), timeout=5)
+        confirm_task = asyncio.create_task(import_service.confirm(organization_id, job_id, COMMAND))
+        await asyncio.wait({confirm_task}, timeout=0.2)
+    finally:
+        continue_refresh.set()
+
+    assert (await asyncio.wait_for(refresh_task, 5)).outcome == "no_active_offers"
+    offer_id = await asyncio.wait_for(confirm_task, 5)
+    async with sessions() as reader:
+        product = await reader.get(Product, product_id)
+        assert product.next_refresh_at is not None and product.next_refresh_at > now
+        assert await reader.get(CompetitorOffer, offer_id) is not None
+
+
 async def test_concurrent_confirm_respects_competitor_limit(
     engine: AsyncEngine, targets: tuple[UUID, UUID, UUID], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -222,6 +272,10 @@ async def test_concurrent_confirm_respects_competitor_limit(
     winner, loser = (first_job, second_job) if isinstance(outcomes[0], UUID) else (second_job, first_job)
     assert await service.confirm(organization_id, winner, COMMAND) in outcomes
     assert await service.confirm(organization_id, existing_job, COMMAND) == existing_offer
+    loser_url = f"{URL}/second" if loser == second_job else f"{URL}/first"
+    retried = await service.start_competitor_import(organization_id, product_id, loser_url)
+    assert retried.job_id == loser
+    assert retried.status == ImportJobStatus.READY_FOR_REVIEW
     with pytest.raises(MaxCompetitorOffersError):
         await service.start_competitor_import(organization_id, product_id, f"{URL}/extra")
     other_job, _ = await ready_import(sessions, organization_id, other_product_id, URL)
