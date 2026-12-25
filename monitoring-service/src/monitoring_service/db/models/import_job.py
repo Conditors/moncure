@@ -38,6 +38,7 @@ class ImportJobStatus(StrEnum):
     READY_FOR_REVIEW = "ready_for_review"
     COMPLETED = "completed"
     FAILED = "failed"
+    REJECTED = "rejected"
 
 
 IMPORT_AWAITING_RESULT_PREDICATE = "status IN ('pending', 'processing')"

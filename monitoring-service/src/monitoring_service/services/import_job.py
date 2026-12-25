@@ -5,8 +5,8 @@ from uuid import UUID
 from monitoring_service.contracts.collection import CollectionCompletedV1, ImportDraftV1
 from monitoring_service.db.models.import_job import ImportJobStatus
 from monitoring_service.db.uow import UnitOfWork
-from monitoring_service.exceptions.domain_exceptions import ImportJobNotFoundError
-from monitoring_service.services.import_dto import ImportJobDetails
+from monitoring_service.exceptions.domain_exceptions import ImportJobNotFoundError, ImportJobImpossibleUpdateError
+from monitoring_service.services.import_dto import ImportJobDetails, ImportJobResult
 
 
 class ImportJobService:
@@ -110,3 +110,35 @@ class ImportJobService:
                         status=job.status,
                         error_code=job.error_code,
                     )
+
+                case ImportJobStatus.REJECTED:
+                    return ImportJobDetails(
+                        job_id=job.id,
+                        status=job.status,
+                        draft_data=ImportDraftV1.model_validate(job.draft_data),       
+                    )
+
+    async def reject(self, organization_id: UUID, job_id: UUID) -> ImportJobResult:
+        async with self._uow_factory() as work:
+            job = await work.import_jobs.get_by_id_for_update_for_organization(
+                organization_id=organization_id,
+                job_id=job_id,
+            )
+
+            if job is None:
+                raise ImportJobNotFoundError(job_id)
+
+            if job.status in (
+                ImportJobStatus.PENDING, ImportJobStatus.PROCESSING,
+                ImportJobStatus.COMPLETED, ImportJobStatus.FAILED,
+            ):
+                raise ImportJobImpossibleUpdateError(job_id)
+
+            elif job.status == ImportJobStatus.REJECTED:
+                return ImportJobResult(job_id=job.id, status=job.status)
+
+            job.status = ImportJobStatus.REJECTED
+
+            result = ImportJobResult(job.id, job.status)
+            await work.commit()
+            return result
